@@ -59,11 +59,258 @@ interface MovieDetails {
   rtScore?: string;
 }
 
-// --- Main Functions ---
+// --- Sheet contract ---------------------------------------------------------
+// This app is meant to be distributed by copying the spreadsheet, so the sheet
+// is owned and edited by the user. Nothing below assumes an exact tab name or
+// an exact header spelling: names are matched on a normalised form (uppercase,
+// no accents, collapsed whitespace) against a list of accepted aliases.
+
+/** Tab names accepted for watched movies, most canonical first. */
+const WATCHED_SHEET_ALIASES = ['READING LOG', 'FILMS', 'MOVIES', 'JOURNAL', 'VU'];
+
+/** Tab names accepted for the watchlist, most canonical first. */
+const WATCHLIST_SHEET_ALIASES = ['A VOIR', 'WATCHLIST', 'TO WATCH'];
+
+/** Headers created when a missing tab has to be built from scratch. */
+const DEFAULT_HEADERS = [
+  'DATE', 'I', 'T', 'TITRE FILM', 'PLOT', 'DUREE', 'GENRES', 'REALISATEUR',
+  'ACTEURS', 'YEAR', 'REMARQUES', 'STATUS', 'SUITE A VOIR (OU PREVUE)',
+  'RT', 'IMDB', 'NOTE'
+];
+
+/**
+ * Canonical field -> accepted header spellings (normalised).
+ * A user who renames "REALISATEUR" to "Director" keeps a working app.
+ */
+const COLUMN_ALIASES: Record<string, string[]> = {
+  'DATE': ['DATE', "DATE D'AJOUT", 'DATE AJOUT', 'DATE ADDED'],
+  'I': ['I', 'AFFICHE', 'POSTER', 'IMAGE'],
+  'T': ['T', 'TRAILER', 'BANDE ANNONCE', 'BANDE-ANNONCE'],
+  'TITRE FILM': ['TITRE FILM', 'TITRE', 'TITLE', 'FILM', 'MOVIE'],
+  'PLOT': ['PLOT', 'SYNOPSIS', 'RESUME', 'DESCRIPTION'],
+  'DUREE': ['DUREE', 'DURATION', 'RUNTIME'],
+  'GENRES': ['GENRES', 'GENRE'],
+  'REALISATEUR': ['REALISATEUR', 'DIRECTOR', 'REAL'],
+  'ACTEURS': ['ACTEURS', 'ACTORS', 'CAST', 'DISTRIBUTION'],
+  'YEAR': ['YEAR', 'ANNEE', 'AN'],
+  'REMARQUES': ['REMARQUES', 'REMARQUE', 'NOTES', 'COMMENTAIRES', 'COMMENTS'],
+  'STATUS': ['STATUS', 'STATUT', 'ETAT'],
+  'SUITE A VOIR (OU PREVUE)': ['SUITE A VOIR (OU PREVUE)', 'SUITE A VOIR', 'SUITE', 'SEQUEL'],
+  'RT': ['RT', 'ROTTEN TOMATOES', 'TOMATO'],
+  'IMDB': ['IMDB', 'IMDB SCORE', 'NOTE IMDB'],
+  'NOTE': ['NOTE', 'MA NOTE', 'MY RATING', 'RATING', 'SCORE']
+};
+
+/** Canonical fields that make a row meaningless if they have nowhere to go. */
+const REQUIRED_FIELDS = ['TITRE FILM'];
+
+/**
+ * Normalises a sheet or header name: uppercase, accents stripped, whitespace
+ * collapsed. "Suite à voir  (ou prévue)" -> "SUITE A VOIR (OU PREVUE)".
+ */
+function normalizeName(value: any): string {
+  return String(value === null || value === undefined ? '' : value)
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Builds normalised header -> canonical field. First alias declared wins. */
+function buildHeaderLookup(): Record<string, string> {
+  const lookup: Record<string, string> = {};
+  Object.keys(COLUMN_ALIASES).forEach(field => {
+    COLUMN_ALIASES[field].forEach(alias => {
+      const key = normalizeName(alias);
+      if (!(key in lookup)) lookup[key] = field;
+    });
+  });
+  return lookup;
+}
+
+/**
+ * Finds a sheet whose name matches one of the given aliases (normalised).
+ * Returns null rather than guessing.
+ */
+function findSheetByAliases(
+  ss: GoogleAppsScript.Spreadsheet.Spreadsheet,
+  aliases: string[]
+): GoogleAppsScript.Spreadsheet.Sheet | null {
+  const sheets = ss.getSheets();
+  for (let i = 0; i < aliases.length; i++) {
+    const target = normalizeName(aliases[i]);
+    for (let j = 0; j < sheets.length; j++) {
+      if (normalizeName(sheets[j].getName()) === target) return sheets[j];
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the sheet holding watched movies. Falls back to the only sheet in
+ * the workbook, otherwise fails loudly listing what it actually found — a
+ * silent fallback to the wrong tab is worse than an error the user can act on.
+ */
+function resolveWatchedSheet(
+  ss: GoogleAppsScript.Spreadsheet.Spreadsheet
+): GoogleAppsScript.Spreadsheet.Sheet {
+  const matched = findSheetByAliases(ss, WATCHED_SHEET_ALIASES);
+  if (matched) return matched;
+
+  const sheets = ss.getSheets();
+  if (sheets.length === 1) return sheets[0];
+
+  const names = sheets.map(s => `"${s.getName()}"`).join(', ');
+  throw new Error(
+    `Aucun onglet de films trouvé. Renommez votre onglet en "Reading Log" ` +
+    `(ou "Films"). Onglets présents : ${names}.`
+  );
+}
+
+/**
+ * Parses a date cell. Real Date values are used directly; strings written by
+ * this app are en-US (M/D/YYYY), so the first component is read as the month
+ * when it can be one and as the day otherwise.
+ */
+function parseSheetDate(value: any): Date | null {
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? null : value;
+  }
+  if (typeof value !== 'string') return null;
+
+  const raw = value.trim();
+  if (!raw) return null;
+
+  const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) {
+    const isoDate = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+    return isNaN(isoDate.getTime()) ? null : isoDate;
+  }
+
+  const parts = raw.split(/[\/.\-]/).map(Number);
+  if (parts.length !== 3 || parts.some(n => isNaN(n))) return null;
+
+  let year = parts[2];
+  if (year < 100) year += 2000;
+  const month = parts[0] <= 12 ? parts[0] : parts[1];
+  const day = parts[0] <= 12 ? parts[1] : parts[0];
+
+  const parsed = new Date(year, month - 1, day);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Extracts a URL from a cell, whichever way the user stored it:
+ *   1. a =HYPERLINK("url","label") formula  (what addMovie writes)
+ *   2. a rich-text link inserted with Ctrl+K in the Sheets UI
+ *   3. a bare URL, or a formula pasted as plain text
+ *
+ * getValues() returns the *computed* value of a formula, so form 1 is only
+ * visible through getFormulas() — reading values alone silently loses the link.
+ */
+function extractCellLink(
+  formula: string,
+  rich: GoogleAppsScript.Spreadsheet.RichTextValue | null,
+  raw: any
+): string | null {
+  const fromFormula = /=\s*HYPERLINK\s*\(\s*"([^"]+)"/i;
+
+  if (formula) {
+    const match = formula.match(fromFormula);
+    if (match) return match[1];
+  }
+
+  if (rich) {
+    const direct = rich.getLinkUrl();
+    if (direct) return direct;
+    const runs = rich.getRuns();
+    for (let i = 0; i < runs.length; i++) {
+      const runUrl = runs[i].getLinkUrl();
+      if (runUrl) return runUrl;
+    }
+  }
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    const match = trimmed.match(fromFormula);
+    if (match) return match[1];
+  }
+
+  return null;
+}
+
+// --- Entry points -----------------------------------------------------------
 
 /**
  * @OnlyCurrentDoc
- * Serve the HTML interface for the Movie Tracker web app.
+ * Adds the app menu when the spreadsheet is opened. This is what makes the
+ * "copy the sheet and you're done" flow work: a bound script is copied with
+ * the spreadsheet, so a copy gets this menu with no deployment step at all.
+ */
+function onOpen(): void {
+  SpreadsheetApp.getUi()
+    .createMenu('🎬 Movie Tracker')
+    .addItem("Ouvrir l'application", 'showApp')
+    .addSeparator()
+    .addItem('Configurer les clés API', 'setupApiKeys')
+    .addToUi();
+}
+
+/** Opens the app in a modal dialog over the spreadsheet. */
+function showApp(): void {
+  const html = HtmlService.createHtmlOutputFromFile('index')
+    .setWidth(1000)
+    .setHeight(720);
+  SpreadsheetApp.getUi().showModalDialog(html, '🎬 Mon Suivi de Films');
+}
+
+/**
+ * Prompts for the API keys and stores them in Script Properties. Script
+ * Properties are NOT copied with the spreadsheet, so every copy needs this
+ * once — doing it from a menu avoids sending users into the script editor.
+ */
+function setupApiKeys(): void {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+
+  const currentTmdb = props.getProperty('TMDB_API_KEY');
+  const tmdbPrompt = ui.prompt(
+    'Configuration — Clé API TMDB (obligatoire)',
+    'Créez une clé gratuite sur themoviedb.org (Paramètres > API), puis collez-la ici.\n\n' +
+      (currentTmdb ? 'Une clé est déjà enregistrée. Laissez vide pour la conserver.' : 'Aucune clé enregistrée pour le moment.'),
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (tmdbPrompt.getSelectedButton() !== ui.Button.OK) return;
+
+  const tmdbKey = tmdbPrompt.getResponseText().trim();
+  if (tmdbKey) props.setProperty('TMDB_API_KEY', tmdbKey);
+
+  const currentOmdb = props.getProperty('OMDB_API_KEY');
+  const omdbPrompt = ui.prompt(
+    'Configuration — Clé API OMDb (optionnelle)',
+    'Uniquement pour les notes IMDb et Rotten Tomatoes. Clé gratuite sur omdbapi.com.\n\n' +
+      (currentOmdb ? 'Une clé est déjà enregistrée. Laissez vide pour la conserver.' : 'Aucune clé enregistrée — les notes seront simplement absentes.'),
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (omdbPrompt.getSelectedButton() === ui.Button.OK) {
+    const omdbKey = omdbPrompt.getResponseText().trim();
+    if (omdbKey) props.setProperty('OMDB_API_KEY', omdbKey);
+  }
+
+  const hasTmdb = !!props.getProperty('TMDB_API_KEY');
+  ui.alert(
+    hasTmdb
+      ? 'Configuration terminée ! Ouvrez l\'application via 🎬 Movie Tracker > Ouvrir l\'application.'
+      : 'Aucune clé TMDB enregistrée : la recherche de films ne fonctionnera pas.'
+  );
+}
+
+/**
+ * @OnlyCurrentDoc
+ * Serve the HTML interface for the Movie Tracker web app. Kept so existing
+ * web-app deployments keep working; new copies should use the menu instead.
  */
 function doGet(e: GoogleAppsScript.Events.DoGet): GoogleAppsScript.HTML.HtmlOutput {
   Logger.log("doGet function completed successfully. Preparing to return HTML.");
@@ -82,7 +329,7 @@ function doGet(e: GoogleAppsScript.Events.DoGet): GoogleAppsScript.HTML.HtmlOutp
 function getTmdbApiKey(): string {
   const apiKey = PropertiesService.getScriptProperties().getProperty('TMDB_API_KEY');
   if (!apiKey) {
-    throw new Error("Clé API TMDB non configurée. Veuillez la définir dans 'Fichier > Propriétés du projet > Propriétés du script'.");
+    throw new Error("Clé API TMDB non configurée. Utilisez le menu '🎬 Movie Tracker > Configurer les clés API'.");
   }
   return apiKey;
 }
@@ -93,9 +340,9 @@ function getTmdbApiKey(): string {
 function getOmdbApiKey(): string | null {
   const apiKey = PropertiesService.getScriptProperties().getProperty('OMDB_API_KEY');
   if (!apiKey) {
-    Logger.log("Clé API OMDb non configurée."); 
+    Logger.log("Clé API OMDb non configurée.");
   }
-  return apiKey; 
+  return apiKey;
 }
 
 /**
@@ -105,59 +352,87 @@ function getOmdbApiKey(): string | null {
 function getMovies(): Movie[] {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = ss.getSheetByName("Reading Log");
-    if (!sheet) {
-      throw new Error("La feuille 'Reading Log' est introuvable !");
-    }
+    const sheet = resolveWatchedSheet(ss);
+
     const dataRange = sheet.getDataRange();
     const values = dataRange.getValues();
-    const headers = values[0]; 
-    
-    const movies = values.slice(1).map(row => {
-      let obj: Movie = {};
-      headers.forEach((header: string, index: number) => {
-        const cellValue = row[index];
-        // Attempt to extract URL and text from HYPERLINK formulas
-        if (typeof cellValue === 'string' && cellValue.toUpperCase().startsWith('=HYPERLINK("')) {
-          try {
-             // Regex to match =HYPERLINK("url", "text")
-             const match = cellValue.match(/=HYPERLINK\("([^"]+)"\s*,\s*"([^"]+)"\)/i);
-             if (match && match.length === 3) {
-                 obj[header + '_Url'] = match[1]; // Store URL separately
-                 obj[header] = match[2]; // Store display text
-             } else {
-                 obj[header] = cellValue; // Fallback if parsing fails
-             }
-          } catch(e) {
-             obj[header] = cellValue; // Fallback on error
+    if (values.length < 2) return [];
+
+    // Formulas and rich text are read alongside values so links survive
+    // whichever way the user stored them (see extractCellLink).
+    const formulas = dataRange.getFormulas();
+    const richText = dataRange.getRichTextValues();
+
+    const headers = values[0].map((header: any) => String(header).trim());
+    const headerLookup = buildHeaderLookup();
+    const titleIndex = headers.findIndex(h => headerLookup[normalizeName(h)] === 'TITRE FILM');
+
+    if (titleIndex === -1) {
+      throw new Error(
+        `Aucune colonne de titre trouvée dans l'onglet "${sheet.getName()}". ` +
+        `Attendu : "TITRE FILM" (ou "Titre", "Title"). ` +
+        `En-têtes présents : ${headers.filter(h => h).map(h => `"${h}"`).join(', ')}.`
+      );
+    }
+
+    const movies: Movie[] = [];
+
+    for (let r = 1; r < values.length; r++) {
+      const row = values[r];
+      const movie: Movie = {};
+      let sortTs = 0;
+
+      for (let c = 0; c < headers.length; c++) {
+        const header = headers[c];
+        if (!header) continue;
+
+        const cellValue = row[c];
+        const canonical = headerLookup[normalizeName(header)];
+
+        const link = extractCellLink(
+          formulas[r] ? formulas[r][c] : '',
+          richText[r] ? richText[r][c] : null,
+          cellValue
+        );
+        if (link) movie[header + '_Url'] = link;
+
+        if (canonical === 'DATE') {
+          const parsed = parseSheetDate(cellValue);
+          if (parsed) {
+            sortTs = parsed.getTime();
+            movie[header] = parsed.toLocaleDateString('en-US');
+          } else {
+            movie[header] = cellValue;
           }
         } else if (cellValue instanceof Date) {
-           obj[header] = cellValue.toLocaleDateString('en-US'); 
+          movie[header] = cellValue.toLocaleDateString('en-US');
+        } else {
+          movie[header] = cellValue;
         }
-        else {
-           obj[header] = cellValue;
-        }
-      });
-      // Ensure essential fields have defaults if empty
-      obj['TITRE FILM'] = obj['TITRE FILM'] || 'Titre inconnu';
-      return obj;
-    }).filter(movie => movie['TITRE FILM'] !== 'Titre inconnu');
 
-    // Sort by date descending
-     movies.sort((a, b) => {
-       const dateA = a.DATE ? new Date(a.DATE.split('/').reverse().join('-')) : new Date(0); 
-       const dateB = b.DATE ? new Date(b.DATE.split('/').reverse().join('-')) : new Date(0);
-       
-       if (isNaN(dateA.getTime()) || isNaN(dateB.getTime())) {
-         return 0; 
-       }
-       return dateB.getTime() - dateA.getTime(); 
-     });
+        // Expose the value under its canonical name too, so a renamed column
+        // still reaches the frontend (which reads TITRE FILM, YEAR, ...).
+        if (canonical && canonical !== header && !(canonical in movie)) {
+          movie[canonical] = movie[header];
+          if (link) movie[canonical + '_Url'] = link;
+        }
+      }
+
+      const title = String(row[titleIndex] === null || row[titleIndex] === undefined ? '' : row[titleIndex]).trim();
+      if (!title) continue; // Skip blank rows rather than inventing a title.
+
+      movie['TITRE FILM'] = title;
+      movie._sortTs = sortTs;
+      movies.push(movie);
+    }
+
+    // Sort by date descending; undated rows sink to the bottom.
+    movies.sort((a, b) => (b._sortTs || 0) - (a._sortTs || 0));
 
     return movies;
   } catch (error: any) {
     Logger.log("Error in getMovies: " + error);
-    throw new Error("Impossible de récupérer les films depuis la feuille: " + error.message);
+    throw new Error(error.message);
   }
 }
 
@@ -169,7 +444,7 @@ function getMovies(): Movie[] {
  */
 function searchTmdb(query: string): any[] {
   if (!query || query.trim().length < 2) {
-    return []; 
+    return [];
   }
   try {
     const apiKey = getTmdbApiKey();
@@ -201,8 +476,8 @@ function searchTmdb(query: string): any[] {
  * @return {Object} Detailed movie information.
  */
 function getTmdbDetails(tmdbId: number): MovieDetails {
-  let tmdbData: TmdbDetailResponse = {}; 
-  let omdbData: any = {}; 
+  let tmdbData: TmdbDetailResponse = {};
+  let omdbData: any = {};
 
   // --- Step 1: Fetch from TMDB ---
   try {
@@ -215,7 +490,7 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
       Logger.log("TMDB Details Error: " + response.getContentText());
       throw new Error("TMDB API error fetching details.");
     }
-    tmdbData = json; 
+    tmdbData = json;
 
   } catch (error: any) {
     Logger.log("Error fetching TMDB details: " + error);
@@ -230,7 +505,7 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
   const genres = tmdbData.genres ? tmdbData.genres.map((g) => g.name).join(', ') : '';
   const year = tmdbData.release_date ? tmdbData.release_date.substring(0, 4) : '';
   const posterPath = tmdbData.poster_path ? `https://image.tmdb.org/t/p/w500${tmdbData.poster_path}` : null;
-  const imdbId = tmdbData.imdb_id || null; 
+  const imdbId = tmdbData.imdb_id || null;
 
   let director = '';
   if (tmdbData.credits && tmdbData.credits.crew) {
@@ -249,7 +524,7 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
     // Prefer English trailer
     const youtubeTrailer = tmdbData.videos.results.find((v) => v.site === 'YouTube' && v.type === 'Trailer' && v.iso_639_1 === 'en')
                         || tmdbData.videos.results.find((v) => v.site === 'YouTube' && v.type === 'Trailer');
-    
+
     if (youtubeTrailer) {
       trailerLink = `https://www.youtube.com/watch?v=${youtubeTrailer.key}`;
     }
@@ -260,14 +535,14 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
   let omdbRtScore = '';
   const omdbApiKey = getOmdbApiKey();
 
-  if (imdbId && omdbApiKey) { 
+  if (imdbId && omdbApiKey) {
     try {
       const omdbUrl = `http://www.omdbapi.com/?apikey=${omdbApiKey}&i=${imdbId}`;
       const omdbResponse = UrlFetchApp.fetch(omdbUrl, { muteHttpExceptions: true });
       const omdbJson = JSON.parse(omdbResponse.getContentText());
 
       if (omdbResponse.getResponseCode() === 200 && omdbJson.Response === "True") {
-        omdbData = omdbJson; 
+        omdbData = omdbJson;
         omdbImdbScore = omdbData.imdbRating && omdbData.imdbRating !== "N/A" ? omdbData.imdbRating : '';
 
         // Find Rotten Tomatoes score
@@ -316,48 +591,41 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
 function addMovie(movieData: MovieDetails): string {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    let targetSheetName = 'Reading Log';
-    
-    // Determine target sheet
-    try {
-      let statusRaw = movieData && movieData.status ? String(movieData.status).trim().toLowerCase() : '';
-      // Remove diacritics
-      statusRaw = statusRaw.normalize('NFD').replace(/\p{Diacritic}/gu, '');
-      
-      if (['a voir', 'a-voir', 'avoir'].includes(statusRaw)) {
-        targetSheetName = 'A voir';
-      }
-    } catch (e) {
-      targetSheetName = 'Reading Log';
-    }
 
-    // Ensure the target sheet exists.
-    let sheet = ss.getSheetByName(targetSheetName);
-    if (!sheet) {
-      const sourceSheet = ss.getSheetByName('Reading Log');
-      if (sourceSheet) {
-        const headersFromSource = sourceSheet.getRange(1, 1, 1, sourceSheet.getLastColumn()).getValues()[0];
-        sheet = ss.insertSheet(targetSheetName);
-        sheet.getRange(1, 1, 1, headersFromSource.length).setValues([headersFromSource]);
-      } else {
-        sheet = ss.insertSheet(targetSheetName);
-        const defaultHeaders = ['DATE','I','T','TITRE FILM','PLOT','DUREE','GENRES','REALISATEUR','ACTEURS','YEAR','REMARQUES','STATUS','SUITE A VOIR (OU PREVUE)','RT','IMDB','NOTE'];
-        sheet.getRange(1, 1, 1, defaultHeaders.length).setValues([defaultHeaders]);
-      }
+    // Route "À voir" to the watchlist tab, everything else to the main log.
+    let statusRaw = movieData && movieData.status ? normalizeName(movieData.status) : '';
+    const wantsWatchlist = ['A VOIR', 'A-VOIR', 'AVOIR', 'TO WATCH'].indexOf(statusRaw) !== -1;
+
+    const aliases = wantsWatchlist ? WATCHLIST_SHEET_ALIASES : WATCHED_SHEET_ALIASES;
+    let sheet = findSheetByAliases(ss, aliases);
+
+    if (!sheet && !wantsWatchlist) {
+      // Main log missing: fall back to the single-sheet case or fail loudly.
+      sheet = resolveWatchedSheet(ss);
     }
 
     if (!sheet) {
-       throw new Error(`La feuille '${targetSheetName}' est introuvable !`);
+      // Watchlist tab does not exist yet: create it, mirroring the main log's
+      // headers when we can so both tabs stay structurally identical.
+      const sourceSheet = findSheetByAliases(ss, WATCHED_SHEET_ALIASES);
+      sheet = ss.insertSheet(WATCHLIST_SHEET_ALIASES[0]);
+      const headersToWrite = sourceSheet && sourceSheet.getLastColumn() > 0
+        ? sourceSheet.getRange(1, 1, 1, sourceSheet.getLastColumn()).getValues()[0]
+        : DEFAULT_HEADERS;
+      sheet.getRange(1, 1, 1, headersToWrite.length).setValues([headersToWrite]);
     }
 
-    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    const lastColumn = sheet.getLastColumn();
+    if (lastColumn === 0) {
+      sheet.getRange(1, 1, 1, DEFAULT_HEADERS.length).setValues([DEFAULT_HEADERS]);
+    }
 
-    // Create a map for column mapping to make it cleaner than a switch statement
+    const headers = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0];
+
     const valueMap: Record<string, () => string | number> = {
       'DATE': () => {
-         const d = movieData.dateAdded || new Date().toLocaleDateString('en-US');
-         const p = d.split('/');
-         return (p.length === 3) ? d : new Date().toLocaleDateString('en-US');
+        const parsed = parseSheetDate(movieData.dateAdded);
+        return (parsed || new Date()).toLocaleDateString('en-US');
       },
       'I': () => movieData.posterUrl ? `=HYPERLINK("${movieData.posterUrl}","I")` : 'I',
       'T': () => {
@@ -382,20 +650,40 @@ function addMovie(movieData: MovieDetails): string {
       }
     };
 
-    const newRow = headers.map(header => {
-       const headerUpper = String(header).toUpperCase().trim();
-       // Check direct match or execute function
-       const mapper = valueMap[headerUpper];
-       if (mapper) return mapper();
-       return ''; // Default if no mapping found
+    const headerLookup = buildHeaderLookup();
+    const placed: string[] = [];
+
+    const newRow = headers.map((header: any) => {
+      const canonical = headerLookup[normalizeName(header)];
+      if (!canonical) return ''; // Column we know nothing about: leave it alone.
+      const mapper = valueMap[canonical];
+      if (!mapper) return '';
+      placed.push(canonical);
+      return mapper();
     });
 
-    sheet.appendRow(newRow);
-    SpreadsheetApp.flush(); 
+    // A row with nowhere to put the title is not worth writing.
+    const missingRequired = REQUIRED_FIELDS.filter(field => placed.indexOf(field) === -1);
+    if (missingRequired.length > 0) {
+      const present = headers.filter((h: any) => String(h).trim()).map((h: any) => `"${h}"`).join(', ');
+      throw new Error(
+        `Colonne(s) obligatoire(s) introuvable(s) dans "${sheet.getName()}" : ` +
+        `${missingRequired.join(', ')}. En-têtes présents : ${present}.`
+      );
+    }
 
-    return `"${movieData.title}" ajouté avec succès à '${sheet.getName()}' !`;
+    sheet.appendRow(newRow);
+    SpreadsheetApp.flush();
+
+    // Report silently-dropped data instead of pretending everything was saved.
+    const dropped = Object.keys(valueMap).filter(field => placed.indexOf(field) === -1);
+    const warning = dropped.length > 0
+      ? ` (colonnes absentes, données non enregistrées : ${dropped.join(', ')})`
+      : '';
+
+    return `"${movieData.title}" ajouté avec succès à '${sheet.getName()}' !${warning}`;
 
   } catch (error: any) {
-     throw new Error("Impossible d'ajouter le film à la feuille: " + error.message); 
+     throw new Error("Impossible d'ajouter le film à la feuille: " + error.message);
   }
 }

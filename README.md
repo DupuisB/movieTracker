@@ -1,82 +1,81 @@
 # Movie Tracker Deluxe 🎬
 
-A Google Apps Script project for tracking movies.
+Track the films you watch in a Google Sheet you own, with a real UI on top of it.
 
-## 🚀 Cloning & Setup
+Search a film, click add, tweak your rating and notes — a row appears in your spreadsheet
+with poster, trailer, director, cast, genres, runtime, and IMDb / Rotten Tomatoes scores
+filled in automatically.
 
-1.  **Clone the repository:**
+The spreadsheet **is** the database. Nothing is hosted anywhere else, there is no account
+to create, and if the app ever breaks you still have a perfectly good spreadsheet.
 
-    ```bash
-    git clone https://github.com/DupuisB/movieTracker.git
-    cd movieTracker
-    ```
+## 🎁 Using it (for anyone with a copy of the sheet)
 
-2.  **Install dependencies:**
-    ```bash
-    npm install
-    ```
+The script is bound to the spreadsheet, so copying the sheet copies the app with it.
+There is no deployment step.
 
-## 🛠️ Development Workflow
+1. **Copy the spreadsheet** (File > Make a copy).
+2. **Reload the copy.** A `🎬 Movie Tracker` menu appears in the menu bar.
+3. **`🎬 Movie Tracker > Configurer les clés API`** — paste a free
+   [TMDB API key](https://www.themoviedb.org/settings/api). Optionally add an
+   [OMDb key](https://www.omdbapi.com/apikey.aspx) for IMDb / RT scores.
+4. **`🎬 Movie Tracker > Ouvrir l'application`.** Done.
 
-The project is structured into:
+Google will ask you to authorise the script the first time (it only requests access to
+this one spreadsheet, plus outbound requests to the film APIs).
 
-- `src/`: Frontend source code (TypeScript, CSS, HTML).
-- `Code.ts`: Backend Google Apps Script logic.
+### Why the API key step can't be automated
 
-### Local Development
+Script Properties are not copied along with the spreadsheet, so each copy needs its own
+key. That's deliberate: your own key means your own quota, and no shared backend for
+anyone to depend on or abuse.
 
-To work on the frontend with hot-reload:
+### Your sheet, your column names
+
+Tab and column names are matched loosely — accents, case, and extra spaces are ignored,
+and common aliases are accepted (`REALISATEUR` / `Director`, `TITRE FILM` / `Title`,
+`DUREE` / `Runtime`, and so on). If a column the app wants is genuinely missing, it says
+so instead of silently dropping the data.
+
+## 🛠️ Development
+
+- `src/` — frontend source (TypeScript, CSS, HTML)
+- `Code.ts` — Apps Script backend
 
 ```bash
-npm run dev
+npm install
+npm run dev     # local dev server (google.script.run is unavailable unless mocked)
+npm run build   # bundle to a single dist/index.html, copied to ./index.html
 ```
 
-_Note: This runs a local dev server. Apps Script functions like `google.script.run` will not work locally unless mocked._
+Apps Script has no module system, so the build exists to flatten things into what it
+expects: Vite + `vite-plugin-singlefile` inline all CSS and JS into one `index.html`, and
+`tsc -p tsconfig.gas.json` transpiles `Code.ts` to a flat `Code.js`. `.claspignore`
+excludes everything else, so only those two generated files reach Google.
 
-### Building for Production
+Type checking is separate from the build: `npx tsc -p tsconfig.json --noEmit`.
 
-To bundle everything into a single file for Apps Script:
-
-```bash
-npm run build
-```
-
-This command:
-
-1.  Compiles TypeScript.
-2.  Bundles CSS and JS into `dist/index.html`.
-3.  Copies `dist/index.html` to `index.html` in the root (required by our Clasp structure).
-
-### Deployment
-
-Optional: To deploy to Google Apps Script manually:
+### Deploying (maintainer only)
 
 ```bash
 npx clasp push
 ```
 
-## 🤖 CI/CD (GitHub Actions)
+Pushing to `main` does this automatically via GitHub Actions, which needs a `CLASP_TOKEN`
+repository secret containing your `~/.clasprc.json` (run `npx clasp login` first).
 
-This repository is configured to automatically deploy on push to the `main` branch.
+Note that copies are forks: they will not receive updates pushed here.
 
-**Requirements:**
-You must set up the `CLASP_TOKEN` secret in your GitHub repository settings.
-
-1.  Run `npx clasp login` locally.
-2.  Copy the content of your `~/.clasprc.json`.
-3.  Go to GitHub repo > Settings > Secrets and variables > Actions.
-4.  Add a new repository secret named `CLASP_TOKEN` with the content of your `.clasprc.json`.
-
-## 📂 Project Structure
+## 📂 Structure
 
 ```
 ├── src/                # Frontend source
 │   ├── main.ts         # Frontend logic
 │   ├── style.css       # Styles
 │   └── index.html      # Entry point
-├── Code.ts             # Backend logic
+├── Code.ts             # Backend logic (menu, sheet I/O, TMDB + OMDb)
 ├── appsscript.json     # Apps Script manifest
-├── package.json        # Dependencies & scripts
-├── vite.config.ts      # Vite configuration
-└── .claspignore        # Files to ignore during push
+├── vite.config.ts      # Frontend bundling
+├── tsconfig.gas.json   # Backend transpilation
+└── .claspignore        # Keeps sources out of the Apps Script project
 ```
