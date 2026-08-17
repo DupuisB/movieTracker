@@ -99,6 +99,79 @@ function getOmdbApiKey(): string | null {
 }
 
 /**
+ * Parses a date cell. Real Date values are used directly; strings written by
+ * this app are en-US (M/D/YYYY), so the first component is read as the month
+ * when it can be one and as the day otherwise.
+ */
+function parseSheetDate(value: any): Date | null {
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? null : value;
+  }
+  if (typeof value !== 'string') return null;
+
+  const raw = value.trim();
+  if (!raw) return null;
+
+  const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) {
+    const isoDate = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+    return isNaN(isoDate.getTime()) ? null : isoDate;
+  }
+
+  const parts = raw.split(/[\/.\-]/).map(Number);
+  if (parts.length !== 3 || parts.some(n => isNaN(n))) return null;
+
+  let year = parts[2];
+  if (year < 100) year += 2000;
+  const month = parts[0] <= 12 ? parts[0] : parts[1];
+  const day = parts[0] <= 12 ? parts[1] : parts[0];
+
+  const parsed = new Date(year, month - 1, day);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Extracts a URL from a cell, whichever way the user stored it:
+ *   1. a =HYPERLINK("url","label") formula  (what addMovie writes)
+ *   2. a rich-text link inserted with Ctrl+K in the Sheets UI
+ *   3. a bare URL, or a formula pasted as plain text
+ *
+ * getValues() returns the *computed* value of a formula, so form 1 is only
+ * visible through getFormulas() — reading values alone silently loses the link.
+ */
+function extractCellLink(
+  formula: string,
+  rich: GoogleAppsScript.Spreadsheet.RichTextValue | null,
+  raw: any
+): string | null {
+  const fromFormula = /=\s*HYPERLINK\s*\(\s*"([^"]+)"/i;
+
+  if (formula) {
+    const match = formula.match(fromFormula);
+    if (match) return match[1];
+  }
+
+  if (rich) {
+    const direct = rich.getLinkUrl();
+    if (direct) return direct;
+    const runs = rich.getRuns();
+    for (let i = 0; i < runs.length; i++) {
+      const runUrl = runs[i].getLinkUrl();
+      if (runUrl) return runUrl;
+    }
+  }
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    const match = trimmed.match(fromFormula);
+    if (match) return match[1];
+  }
+
+  return null;
+}
+
+/**
  * Fetches movie data from the Google Sheet.
  * @return {Array<Object>} An array of movie objects.
  */
@@ -111,48 +184,59 @@ function getMovies(): Movie[] {
     }
     const dataRange = sheet.getDataRange();
     const values = dataRange.getValues();
-    const headers = values[0]; 
-    
-    const movies = values.slice(1).map(row => {
-      let obj: Movie = {};
-      headers.forEach((header: string, index: number) => {
-        const cellValue = row[index];
-        // Attempt to extract URL and text from HYPERLINK formulas
-        if (typeof cellValue === 'string' && cellValue.toUpperCase().startsWith('=HYPERLINK("')) {
-          try {
-             // Regex to match =HYPERLINK("url", "text")
-             const match = cellValue.match(/=HYPERLINK\("([^"]+)"\s*,\s*"([^"]+)"\)/i);
-             if (match && match.length === 3) {
-                 obj[header + '_Url'] = match[1]; // Store URL separately
-                 obj[header] = match[2]; // Store display text
-             } else {
-                 obj[header] = cellValue; // Fallback if parsing fails
-             }
-          } catch(e) {
-             obj[header] = cellValue; // Fallback on error
+    if (values.length < 2) return [];
+
+    // Formulas and rich text are read alongside values so links survive
+    // whichever way the user stored them (see extractCellLink).
+    const formulas = dataRange.getFormulas();
+    const richText = dataRange.getRichTextValues();
+
+    const headers = values[0].map((header: any) => String(header).trim());
+    const movies: Movie[] = [];
+
+    for (let r = 1; r < values.length; r++) {
+      const row = values[r];
+      const movie: Movie = {};
+      let sortTs = 0;
+
+      for (let c = 0; c < headers.length; c++) {
+        const header = headers[c];
+        if (!header) continue;
+
+        const cellValue = row[c];
+
+        const link = extractCellLink(
+          formulas[r] ? formulas[r][c] : '',
+          richText[r] ? richText[r][c] : null,
+          cellValue
+        );
+        if (link) movie[header + '_Url'] = link;
+
+        if (header.toUpperCase() === 'DATE') {
+          const parsed = parseSheetDate(cellValue);
+          if (parsed) {
+            sortTs = parsed.getTime();
+            movie[header] = parsed.toLocaleDateString('en-US');
+          } else {
+            movie[header] = cellValue;
           }
         } else if (cellValue instanceof Date) {
-           obj[header] = cellValue.toLocaleDateString('en-US'); 
+          movie[header] = cellValue.toLocaleDateString('en-US');
+        } else {
+          movie[header] = cellValue;
         }
-        else {
-           obj[header] = cellValue;
-        }
-      });
-      // Ensure essential fields have defaults if empty
-      obj['TITRE FILM'] = obj['TITRE FILM'] || 'Titre inconnu';
-      return obj;
-    }).filter(movie => movie['TITRE FILM'] !== 'Titre inconnu');
+      }
 
-    // Sort by date descending
-     movies.sort((a, b) => {
-       const dateA = a.DATE ? new Date(a.DATE.split('/').reverse().join('-')) : new Date(0); 
-       const dateB = b.DATE ? new Date(b.DATE.split('/').reverse().join('-')) : new Date(0);
-       
-       if (isNaN(dateA.getTime()) || isNaN(dateB.getTime())) {
-         return 0; 
-       }
-       return dateB.getTime() - dateA.getTime(); 
-     });
+      const title = String(movie['TITRE FILM'] === null || movie['TITRE FILM'] === undefined ? '' : movie['TITRE FILM']).trim();
+      if (!title) continue; // Skip blank rows rather than inventing a title.
+
+      movie['TITRE FILM'] = title;
+      movie._sortTs = sortTs;
+      movies.push(movie);
+    }
+
+    // Sort by date descending; undated rows sink to the bottom.
+    movies.sort((a, b) => (b._sortTs || 0) - (a._sortTs || 0));
 
     return movies;
   } catch (error: any) {
