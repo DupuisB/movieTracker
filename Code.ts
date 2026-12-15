@@ -168,10 +168,42 @@ function resolveWatchedSheet(
   );
 }
 
+/** Formats a Date as local YYYY-MM-DD (unambiguous across US/FR locales). */
+function formatIsoDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/** Validates that a value is an http(s) URL, returning null otherwise. */
+function safeHttpUrl(value: any): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+/** Builds a safe =HYPERLINK formula, or returns the plain label if URL is invalid. */
+function buildHyperlinkFormula(url: string | undefined, label: string): string {
+  const safe = safeHttpUrl(url);
+  if (!safe) return label;
+  return `=HYPERLINK("${safe.replace(/"/g, '%22')}","${label}")`;
+}
+
+/** Prevents Google Sheets from interpreting plain user text (e.g. "- great ending") as a formula. */
+function sanitizeSheetText(value: any): string {
+  const text = String(value === null || value === undefined ? '' : value);
+  if (/^[\s]*[=+\-@\t\r]/.test(text)) {
+    return `'${text}`;
+  }
+  return text;
+}
+
 /**
- * Parses a date cell. Real Date values are used directly; strings written by
- * this app are en-US (M/D/YYYY), so the first component is read as the month
- * when it can be one and as the day otherwise.
+ * Parses a date cell. Real Date values and ISO YYYY-MM-DD strings are used
+ * directly; legacy strings written by older versions of this app were en-US
+ * (M/D/YYYY), so the first component is read as the month when <= 12 and as
+ * the day otherwise.
  */
 function parseSheetDate(value: any): Date | null {
   if (value instanceof Date) {
@@ -218,24 +250,31 @@ function extractCellLink(
 
   if (formula) {
     const match = formula.match(fromFormula);
-    if (match) return match[1];
+    if (match) {
+      const safe = safeHttpUrl(match[1]);
+      if (safe) return safe;
+    }
   }
 
   if (rich) {
-    const direct = rich.getLinkUrl();
+    const direct = safeHttpUrl(rich.getLinkUrl());
     if (direct) return direct;
     const runs = rich.getRuns();
     for (let i = 0; i < runs.length; i++) {
-      const runUrl = runs[i].getLinkUrl();
+      const runUrl = safeHttpUrl(runs[i].getLinkUrl());
       if (runUrl) return runUrl;
     }
   }
 
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    const direct = safeHttpUrl(trimmed);
+    if (direct) return direct;
     const match = trimmed.match(fromFormula);
-    if (match) return match[1];
+    if (match) {
+      const safe = safeHttpUrl(match[1]);
+      if (safe) return safe;
+    }
   }
 
   return null;
@@ -400,12 +439,12 @@ function getMovies(): Movie[] {
           const parsed = parseSheetDate(cellValue);
           if (parsed) {
             sortTs = parsed.getTime();
-            movie[header] = parsed.toLocaleDateString('en-US');
+            movie[header] = formatIsoDate(parsed);
           } else {
             movie[header] = cellValue;
           }
         } else if (cellValue instanceof Date) {
-          movie[header] = cellValue.toLocaleDateString('en-US');
+          movie[header] = formatIsoDate(cellValue);
         } else {
           movie[header] = cellValue;
         }
@@ -461,7 +500,7 @@ function searchTmdb(query: string): any[] {
       id: movie.id,
       title: movie.title,
       year: movie.release_date ? movie.release_date.substring(0, 4) : 'N/A',
-      poster_path: movie.poster_path ? `https://image.tmdb.org/t/p/w200${movie.poster_path}` : 'https://via.placeholder.com/100x150.png?text=No+Image',
+      poster_path: movie.poster_path ? `https://image.tmdb.org/t/p/w200${movie.poster_path}` : undefined,
       overview: movie.overview
     }));
   } catch (error: any) {
@@ -537,7 +576,7 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
 
   if (imdbId && omdbApiKey) {
     try {
-      const omdbUrl = `http://www.omdbapi.com/?apikey=${omdbApiKey}&i=${imdbId}`;
+      const omdbUrl = `https://www.omdbapi.com/?apikey=${encodeURIComponent(omdbApiKey)}&i=${encodeURIComponent(imdbId)}`;
       const omdbResponse = UrlFetchApp.fetch(omdbUrl, { muteHttpExceptions: true });
       const omdbJson = JSON.parse(omdbResponse.getContentText());
 
@@ -575,7 +614,7 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
     imdbScore: omdbImdbScore,
     rtScore: omdbRtScore,
     // Default values for modal
-    dateAdded: new Date().toLocaleDateString('en-US'),
+    dateAdded: formatIsoDate(new Date()),
     status: 'Vu', // Default 'Watched'
     suite: 'FALSE',
     remarques: '',
@@ -622,32 +661,38 @@ function addMovie(movieData: MovieDetails): string {
 
     const headers = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0];
 
-    const valueMap: Record<string, () => string | number> = {
-      'DATE': () => {
-        const parsed = parseSheetDate(movieData.dateAdded);
-        return (parsed || new Date()).toLocaleDateString('en-US');
-      },
-      'I': () => movieData.posterUrl ? `=HYPERLINK("${movieData.posterUrl}","I")` : 'I',
-      'T': () => {
-        const link = movieData.trailerLink || movieData.imdbLink;
-        return link ? `=HYPERLINK("${link}","T")` : 'T';
-      },
-      'TITRE FILM': () => movieData.title || '',
-      'PLOT': () => movieData.plot || '',
-      'DUREE': () => movieData.duration || '',
-      'GENRES': () => movieData.genres || '',
-      'REALISATEUR': () => movieData.director || '',
-      'ACTEURS': () => movieData.actors || '',
-      'YEAR': () => movieData.year || '',
-      'REMARQUES': () => movieData.remarques || '',
-      'STATUS': () => movieData.status || 'Vu',
-      'SUITE A VOIR (OU PREVUE)': () => movieData.suite ? String(movieData.suite).toUpperCase() : 'FALSE',
-      'RT': () => movieData.rtScore || '',
-      'IMDB': () => movieData.imdbScore || '',
-      'NOTE': () => {
-        const n = parseFloat(movieData.note || '');
-        return !isNaN(n) ? n : '';
+    const rawNote = movieData.note !== undefined && movieData.note !== null
+      ? String(movieData.note).trim().replace(',', '.')
+      : '';
+    let parsedNote: number | '' = '';
+    if (rawNote !== '') {
+      const n = parseFloat(rawNote);
+      if (isNaN(n) || n < 0 || n > 20) {
+        throw new Error('La note doit être un nombre compris entre 0 et 20.');
       }
+      parsedNote = n;
+    }
+
+    const valueMap: Record<string, () => string | number | Date> = {
+      'DATE': () => {
+        const parsed = parseSheetDate(movieData.dateAdded) || new Date();
+        return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+      },
+      'I': () => buildHyperlinkFormula(movieData.posterUrl, 'I'),
+      'T': () => buildHyperlinkFormula(movieData.trailerLink || movieData.imdbLink, 'T'),
+      'TITRE FILM': () => sanitizeSheetText(movieData.title || ''),
+      'PLOT': () => sanitizeSheetText(movieData.plot || ''),
+      'DUREE': () => sanitizeSheetText(movieData.duration || ''),
+      'GENRES': () => sanitizeSheetText(movieData.genres || ''),
+      'REALISATEUR': () => sanitizeSheetText(movieData.director || ''),
+      'ACTEURS': () => sanitizeSheetText(movieData.actors || ''),
+      'YEAR': () => sanitizeSheetText(movieData.year || ''),
+      'REMARQUES': () => sanitizeSheetText(movieData.remarques || ''),
+      'STATUS': () => sanitizeSheetText(movieData.status || 'Vu'),
+      'SUITE A VOIR (OU PREVUE)': () => movieData.suite ? String(movieData.suite).toUpperCase() : 'FALSE',
+      'RT': () => sanitizeSheetText(movieData.rtScore || ''),
+      'IMDB': () => sanitizeSheetText(movieData.imdbScore || ''),
+      'NOTE': () => parsedNote
     };
 
     const headerLookup = buildHeaderLookup();
