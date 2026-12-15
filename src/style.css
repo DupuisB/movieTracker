@@ -313,6 +313,10 @@ body {
   box-shadow: var(--shadow);
 }
 
+.movie-card-watchlist {
+  border-left: 3px solid var(--warning);
+}
+
 .movie-poster {
   width: 56px;
   height: 84px;
@@ -404,6 +408,27 @@ body {
 
 .movie-actions a:hover {
   color: var(--accent);
+}
+
+.btn-mark-seen {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--success);
+  cursor: pointer;
+  transition: all var(--transition);
+  font-size: 0.8rem;
+}
+
+.btn-mark-seen:hover {
+  background: var(--success);
+  border-color: var(--success);
+  color: #fff;
 }
 
 /* === Loading & Empty States === */

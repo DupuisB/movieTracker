@@ -10,7 +10,16 @@ interface Movie {
   YEAR?: string;
   REALISATEUR?: string;
   ACTEURS?: string;
+  DUREE?: string;
+  GENRES?: string;
+  PLOT?: string;
+  REMARQUES?: string;
   STATUS?: string;
+  IMDB?: string;
+  RT?: string;
+  NOTE?: string | number;
+  _source?: 'watched' | 'watchlist';
+  _sortTs?: number;
   [key: string]: any; // Kept for flexibility with sheet columns
 }
 
@@ -385,84 +394,157 @@ function getOmdbApiKey(): string | null {
 }
 
 /**
- * Fetches movie data from the Google Sheet.
+ * Reads all non-blank movie rows from a single sheet, normalising headers,
+ * extracting cell links, and parsing dates.
+ */
+function readMoviesFromSheet(
+  sheet: GoogleAppsScript.Spreadsheet.Sheet,
+  headerLookup: Record<string, string>,
+  source: 'watched' | 'watchlist',
+  requireTitleColumn: boolean
+): Movie[] {
+  const dataRange = sheet.getDataRange();
+  const values = dataRange.getValues();
+  if (values.length < 2) return [];
+
+  // Formulas and rich text are read alongside values so links survive
+  // whichever way the user stored them (see extractCellLink).
+  const formulas = dataRange.getFormulas();
+  const richText = dataRange.getRichTextValues();
+
+  const headers = values[0].map((header: any) => String(header).trim());
+  const titleIndex = headers.findIndex(h => headerLookup[normalizeName(h)] === 'TITRE FILM');
+
+  if (titleIndex === -1) {
+    if (!requireTitleColumn) return [];
+    throw new Error(
+      `Aucune colonne de titre trouvée dans l'onglet "${sheet.getName()}". ` +
+      `Attendu : "TITRE FILM" (ou "Titre", "Title"). ` +
+      `En-têtes présents : ${headers.filter(h => h).map(h => `"${h}"`).join(', ')}.`
+    );
+  }
+
+  const movies: Movie[] = [];
+
+  for (let r = 1; r < values.length; r++) {
+    const row = values[r];
+    const movie: Movie = {};
+    let sortTs = 0;
+
+    for (let c = 0; c < headers.length; c++) {
+      const header = headers[c];
+      if (!header) continue;
+
+      const cellValue = row[c];
+      const canonical = headerLookup[normalizeName(header)];
+
+      const link = extractCellLink(
+        formulas[r] ? formulas[r][c] : '',
+        richText[r] ? richText[r][c] : null,
+        cellValue
+      );
+      if (link) movie[header + '_Url'] = link;
+
+      if (canonical === 'DATE') {
+        const parsed = parseSheetDate(cellValue);
+        if (parsed) {
+          sortTs = parsed.getTime();
+          movie[header] = formatIsoDate(parsed);
+        } else {
+          movie[header] = cellValue;
+        }
+      } else if (cellValue instanceof Date) {
+        movie[header] = formatIsoDate(cellValue);
+      } else {
+        movie[header] = cellValue;
+      }
+
+      // Expose the value under its canonical name too, so a renamed column
+      // still reaches the frontend (which reads TITRE FILM, YEAR, ...).
+      if (canonical && canonical !== header && !(canonical in movie)) {
+        movie[canonical] = movie[header];
+        if (link) movie[canonical + '_Url'] = link;
+      }
+    }
+
+    const title = String(row[titleIndex] === null || row[titleIndex] === undefined ? '' : row[titleIndex]).trim();
+    if (!title) continue; // Skip blank rows rather than inventing a title.
+
+    movie['TITRE FILM'] = title;
+    movie._source = source;
+    if (source === 'watchlist') {
+      movie.STATUS = 'À voir';
+    }
+    movie._sortTs = sortTs;
+    movies.push(movie);
+  }
+
+  return movies;
+}
+
+/**
+ * Deletes any matching row(s) from the watchlist ("A VOIR") sheet when a movie
+ * is logged as seen. Matches on normalised title, and also checks year when
+ * both rows carry a year so remakes aren't removed by mistake.
+ */
+function removeMovieFromWatchlist(
+  ss: GoogleAppsScript.Spreadsheet.Spreadsheet,
+  targetSheet: GoogleAppsScript.Spreadsheet.Sheet,
+  title: string,
+  year: string
+): { removed: number; sheetName: string } {
+  const watchlistSheet = findSheetByAliases(ss, WATCHLIST_SHEET_ALIASES);
+  if (!watchlistSheet || watchlistSheet.getSheetId() === targetSheet.getSheetId()) {
+    return { removed: 0, sheetName: '' };
+  }
+
+  const values = watchlistSheet.getDataRange().getValues();
+  if (values.length < 2) return { removed: 0, sheetName: watchlistSheet.getName() };
+
+  const headerLookup = buildHeaderLookup();
+  const headers = values[0].map((h: any) => String(h).trim());
+  const titleIndex = headers.findIndex(h => headerLookup[normalizeName(h)] === 'TITRE FILM');
+  if (titleIndex === -1) return { removed: 0, sheetName: watchlistSheet.getName() };
+
+  const yearIndex = headers.findIndex(h => headerLookup[normalizeName(h)] === 'YEAR');
+  const targetTitle = normalizeName(title);
+  const targetYear = String(year || '').trim();
+  if (!targetTitle) return { removed: 0, sheetName: watchlistSheet.getName() };
+
+  let removed = 0;
+  // Iterate bottom-up so deleting a row does not shift earlier indices.
+  for (let r = values.length - 1; r >= 1; r--) {
+    const rowTitle = normalizeName(values[r][titleIndex]);
+    if (rowTitle !== targetTitle) continue;
+
+    if (yearIndex !== -1 && targetYear) {
+      const rowYear = String(values[r][yearIndex] === null || values[r][yearIndex] === undefined ? '' : values[r][yearIndex]).trim();
+      if (rowYear && rowYear !== targetYear) continue;
+    }
+
+    watchlistSheet.deleteRow(r + 1);
+    removed++;
+  }
+
+  return { removed, sheetName: watchlistSheet.getName() };
+}
+
+/**
+ * Fetches movie data from both the watched sheet and the optional "A VOIR" watchlist sheet.
  * @return {Array<Object>} An array of movie objects.
  */
 function getMovies(): Movie[] {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = resolveWatchedSheet(ss);
-
-    const dataRange = sheet.getDataRange();
-    const values = dataRange.getValues();
-    if (values.length < 2) return [];
-
-    // Formulas and rich text are read alongside values so links survive
-    // whichever way the user stored them (see extractCellLink).
-    const formulas = dataRange.getFormulas();
-    const richText = dataRange.getRichTextValues();
-
-    const headers = values[0].map((header: any) => String(header).trim());
+    const watchedSheet = resolveWatchedSheet(ss);
     const headerLookup = buildHeaderLookup();
-    const titleIndex = headers.findIndex(h => headerLookup[normalizeName(h)] === 'TITRE FILM');
 
-    if (titleIndex === -1) {
-      throw new Error(
-        `Aucune colonne de titre trouvée dans l'onglet "${sheet.getName()}". ` +
-        `Attendu : "TITRE FILM" (ou "Titre", "Title"). ` +
-        `En-têtes présents : ${headers.filter(h => h).map(h => `"${h}"`).join(', ')}.`
-      );
-    }
+    const movies = readMoviesFromSheet(watchedSheet, headerLookup, 'watched', true);
 
-    const movies: Movie[] = [];
-
-    for (let r = 1; r < values.length; r++) {
-      const row = values[r];
-      const movie: Movie = {};
-      let sortTs = 0;
-
-      for (let c = 0; c < headers.length; c++) {
-        const header = headers[c];
-        if (!header) continue;
-
-        const cellValue = row[c];
-        const canonical = headerLookup[normalizeName(header)];
-
-        const link = extractCellLink(
-          formulas[r] ? formulas[r][c] : '',
-          richText[r] ? richText[r][c] : null,
-          cellValue
-        );
-        if (link) movie[header + '_Url'] = link;
-
-        if (canonical === 'DATE') {
-          const parsed = parseSheetDate(cellValue);
-          if (parsed) {
-            sortTs = parsed.getTime();
-            movie[header] = formatIsoDate(parsed);
-          } else {
-            movie[header] = cellValue;
-          }
-        } else if (cellValue instanceof Date) {
-          movie[header] = formatIsoDate(cellValue);
-        } else {
-          movie[header] = cellValue;
-        }
-
-        // Expose the value under its canonical name too, so a renamed column
-        // still reaches the frontend (which reads TITRE FILM, YEAR, ...).
-        if (canonical && canonical !== header && !(canonical in movie)) {
-          movie[canonical] = movie[header];
-          if (link) movie[canonical + '_Url'] = link;
-        }
-      }
-
-      const title = String(row[titleIndex] === null || row[titleIndex] === undefined ? '' : row[titleIndex]).trim();
-      if (!title) continue; // Skip blank rows rather than inventing a title.
-
-      movie['TITRE FILM'] = title;
-      movie._sortTs = sortTs;
-      movies.push(movie);
+    const watchlistSheet = findSheetByAliases(ss, WATCHLIST_SHEET_ALIASES);
+    if (watchlistSheet && watchlistSheet.getSheetId() !== watchedSheet.getSheetId()) {
+      const watchlistMovies = readMoviesFromSheet(watchlistSheet, headerLookup, 'watchlist', false);
+      movies.push(...watchlistMovies);
     }
 
     // Sort by date descending; undated rows sink to the bottom.
@@ -632,8 +714,9 @@ function addMovie(movieData: MovieDetails): string {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
 
     // Route "À voir" to the watchlist tab, everything else to the main log.
-    let statusRaw = movieData && movieData.status ? normalizeName(movieData.status) : '';
+    const statusRaw = normalizeName(movieData && movieData.status ? movieData.status : 'Vu');
     const wantsWatchlist = ['A VOIR', 'A-VOIR', 'AVOIR', 'TO WATCH'].indexOf(statusRaw) !== -1;
+    const isSeen = ['VU', 'WATCHED', 'SEEN'].indexOf(statusRaw) !== -1;
 
     const aliases = wantsWatchlist ? WATCHLIST_SHEET_ALIASES : WATCHED_SHEET_ALIASES;
     let sheet = findSheetByAliases(ss, aliases);
@@ -718,6 +801,15 @@ function addMovie(movieData: MovieDetails): string {
     }
 
     sheet.appendRow(newRow);
+
+    let removedNotice = '';
+    if (!wantsWatchlist && isSeen) {
+      const removal = removeMovieFromWatchlist(ss, sheet, movieData.title || '', movieData.year || '');
+      if (removal.removed > 0) {
+        removedNotice = ` — retiré de '${removal.sheetName}'`;
+      }
+    }
+
     SpreadsheetApp.flush();
 
     // Report silently-dropped data instead of pretending everything was saved.
@@ -726,7 +818,7 @@ function addMovie(movieData: MovieDetails): string {
       ? ` (colonnes absentes, données non enregistrées : ${dropped.join(', ')})`
       : '';
 
-    return `"${movieData.title}" ajouté avec succès à '${sheet.getName()}' !${warning}`;
+    return `"${movieData.title}" ajouté avec succès à '${sheet.getName()}'${removedNotice} !${warning}`;
 
   } catch (error: any) {
      throw new Error("Impossible d'ajouter le film à la feuille: " + error.message);

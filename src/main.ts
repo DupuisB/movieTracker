@@ -27,12 +27,16 @@
       YEAR?: string;
       REALISATEUR?: string;
       ACTEURS?: string;
+      DUREE?: string;
+      REMARQUES?: string;
       STATUS?: string;
       IMDB?: string;
       RT?: string;
-      NOTE?: string;
+      NOTE?: string | number;
       GENRES?: string;
       PLOT?: string;
+      _source?: 'watched' | 'watchlist';
+      _sortTs?: number;
       [key: string]: any;
   }
 
@@ -68,6 +72,7 @@
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'%3E%3Crect width='200' height='300' fill='%23f1f5f9'/%3E%3Ctext x='100' y='158' text-anchor='middle' font-size='48'%3E%F0%9F%8E%AC%3C/text%3E%3C/svg%3E";
 
   let feedbackTimer: number | null = null;
+  let loadedMovies: Movie[] = [];
 
   // --- DOM ---
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -105,6 +110,15 @@
       btn.innerHTML = '<span class="spinner spinner-sm"></span>';
       handleAddMovie(tmdbId, btn);
     }
+  });
+
+  movieGrid.addEventListener('click', (e: MouseEvent) => {
+    const btn = (e.target as HTMLElement).closest('.btn-mark-seen') as HTMLButtonElement | null;
+    if (!btn?.dataset.movieIndex) return;
+    const idx = parseInt(btn.dataset.movieIndex, 10);
+    const movie = loadedMovies[idx];
+    if (!movie) return;
+    openMarkAsSeenModal(movie);
   });
 
   // --- Helpers ---
@@ -236,18 +250,51 @@
       .getMovies();
   }
 
+  function isWatchlistMovie(movie: Movie): boolean {
+    if (movie._source === 'watchlist') return true;
+    if (!movie.STATUS) return false;
+    const s = movie.STATUS.trim().toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
+    return s === 'a voir' || s === 'a-voir' || s === 'avoir' || s === 'to watch';
+  }
+
+  function openMarkAsSeenModal(movie: Movie) {
+    const trailerOrImdb = movie.T_Url || '';
+    const isImdb = /imdb\.com/i.test(trailerOrImdb);
+    populateAndShowModal({
+      title: movie['TITRE FILM'] || '',
+      year: movie.YEAR ? String(movie.YEAR) : '',
+      director: movie.REALISATEUR ? String(movie.REALISATEUR) : '',
+      actors: movie.ACTEURS ? String(movie.ACTEURS) : '',
+      genres: movie.GENRES ? String(movie.GENRES) : '',
+      duration: movie.DUREE ? String(movie.DUREE) : '',
+      plot: movie.PLOT ? String(movie.PLOT) : '',
+      posterUrl: movie.I_Url || '',
+      trailerLink: !isImdb ? trailerOrImdb : '',
+      imdbLink: isImdb ? trailerOrImdb : '',
+      imdbScore: movie.IMDB ? String(movie.IMDB) : '',
+      rtScore: movie.RT ? String(movie.RT) : '',
+      remarques: movie.REMARQUES ? String(movie.REMARQUES) : '',
+      note: movie.NOTE !== undefined && movie.NOTE !== null ? String(movie.NOTE) : '',
+      dateAdded: todayIsoDate(),
+      status: 'Vu',
+      suite: String(movie['SUITE A VOIR (OU PREVUE)'] || 'FALSE').toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE',
+    });
+  }
+
   function displayMovies(movies: Movie[]) {
     movieListLoadingDiv.classList.add('d-none');
+    loadedMovies = movies || [];
 
-    if (!movies || movies.length === 0) {
+    if (loadedMovies.length === 0) {
       movieGrid.innerHTML = '<div class="empty-state"><p>Aucun film dans la liste.<br>Recherchez un film ci-dessus pour commencer !</p></div>';
       movieCountEl.textContent = '0 films';
       return;
     }
 
-    movieCountEl.textContent = `${movies.length} film${movies.length > 1 ? 's' : ''}`;
+    movieCountEl.textContent = `${loadedMovies.length} film${loadedMovies.length > 1 ? 's' : ''}`;
 
-    movieGrid.innerHTML = movies.map(movie => {
+    movieGrid.innerHTML = loadedMovies.map((movie, idx) => {
+      const fromWatchlist = isWatchlistMovie(movie);
       const posterUrl = safeUrl(movie.I_Url);
       const trailerUrl = safeUrl(movie.T_Url);
       const posterImg = posterUrl
@@ -257,13 +304,19 @@
       const title = escHtml(movie['TITRE FILM'] || 'Sans titre');
       const year = movie.YEAR ? escHtml(String(movie.YEAR)) : '';
       const director = movie.REALISATEUR ? escHtml(String(movie.REALISATEUR)) : '';
+      const displayStatus = fromWatchlist ? 'À voir' : movie.STATUS;
 
       const actions: string[] = [];
+      if (fromWatchlist) {
+        actions.push(
+          `<button type="button" class="btn-mark-seen" data-movie-index="${idx}" title="Marquer comme vu"><i class="fa-solid fa-check"></i></button>`
+        );
+      }
       if (trailerUrl) actions.push(`<a href="${trailerUrl}" target="_blank" rel="noopener noreferrer" title="Trailer / IMDb"><i class="fa-solid fa-clapperboard"></i></a>`);
       if (posterUrl) actions.push(`<a href="${posterUrl}" target="_blank" rel="noopener noreferrer" title="Affiche"><i class="fa-solid fa-image"></i></a>`);
 
       return `
-        <div class="movie-card">
+        <div class="movie-card${fromWatchlist ? ' movie-card-watchlist' : ''}">
           ${posterImg}
           <div class="movie-info">
             <div class="movie-title-row">
@@ -272,7 +325,7 @@
             </div>
             ${director ? `<div class="movie-meta">${director}</div>` : ''}
             <div class="movie-tags">
-              ${statusBadge(movie.STATUS)}
+              ${statusBadge(displayStatus)}
               ${scorePills(movie)}
             </div>
           </div>
