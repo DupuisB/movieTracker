@@ -44,16 +44,15 @@ so instead of silently dropping the data.
 
 ```bash
 npm install
-npm run dev     # local dev server (google.script.run is unavailable unless mocked)
-npm run build   # bundle to a single dist/index.html, copied to ./index.html
+npm run dev        # local dev server (uses an in-memory mock for google.script.run)
+npm run typecheck  # strict TypeScript check across frontend and Code.ts
+npm run build      # bundles dist/index.html -> ./index.html and transpiles Code.ts -> ./Code.js
 ```
 
-Apps Script has no module system, so the build exists to flatten things into what it
+Apps Script has no module system, so `npm run build` flattens everything into what it
 expects: Vite + `vite-plugin-singlefile` inline all CSS and JS into one `index.html`, and
 `tsc -p tsconfig.gas.json` transpiles `Code.ts` to a flat `Code.js`. `.claspignore`
-excludes everything else, so only those two generated files reach Google.
-
-Type checking is separate from the build: `npx tsc -p tsconfig.json --noEmit`.
+excludes everything else, so only those two generated files (plus `appsscript.json`) reach Google.
 
 ### Deploying (maintainer only)
 

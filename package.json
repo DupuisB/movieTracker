@@ -5,8 +5,10 @@
   "main": "Code.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && cp dist/index.html index.html",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build:web": "vite build && cp dist/index.html index.html",
+    "build:gas": "tsc -p tsconfig.gas.json && cp build/Code.js Code.js",
+    "build": "npm run build:web && npm run build:gas"
   },
   "keywords": [],
   "author": "",
