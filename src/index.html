@@ -43,6 +43,28 @@
           <span id="movieCount" class="movie-count"></span>
         </div>
 
+        <div id="collectionControls" class="collection-controls d-none">
+          <div class="collection-toolbar">
+            <div class="collection-search-wrap">
+              <i class="fas fa-filter"></i>
+              <input type="search" id="collectionFilterInput" placeholder="Filtrer (titre, réalisateur, acteur, genre, année…)" aria-label="Filtrer ma collection">
+            </div>
+            <select id="collectionSortSelect" class="collection-sort" aria-label="Trier la collection">
+              <option value="date-desc" selected>Plus récents</option>
+              <option value="note-desc">Ma note</option>
+              <option value="imdb-desc">Note IMDb</option>
+              <option value="year-desc">Année</option>
+              <option value="title-asc">Titre (A–Z)</option>
+            </select>
+          </div>
+          <div id="statusFilterBar" class="status-filter-pills" role="group" aria-label="Filtrer par statut">
+            <button type="button" class="filter-pill active" data-status-filter="all">Tous</button>
+            <button type="button" class="filter-pill" data-status-filter="vu">Vu</button>
+            <button type="button" class="filter-pill" data-status-filter="a-voir">À voir</button>
+            <button type="button" class="filter-pill" data-status-filter="abandonne">Abandonné</button>
+          </div>
+        </div>
+
         <div id="movieListLoading" class="loading-state d-none">
           <div class="spinner"></div>
           <p style="margin-top:0.75rem;color:var(--text-muted)">Chargement…</p>

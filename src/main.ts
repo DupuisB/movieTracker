@@ -71,8 +71,14 @@
   const POSTER_FALLBACK_SVG =
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'%3E%3Crect width='200' height='300' fill='%23f1f5f9'/%3E%3Ctext x='100' y='158' text-anchor='middle' font-size='48'%3E%F0%9F%8E%AC%3C/text%3E%3C/svg%3E";
 
+  type StatusFilter = 'all' | 'vu' | 'a-voir' | 'abandonne';
+  type SortOption = 'date-desc' | 'note-desc' | 'imdb-desc' | 'year-desc' | 'title-asc';
+
   let feedbackTimer: number | null = null;
   let loadedMovies: Movie[] = [];
+  let activeStatusFilter: StatusFilter = 'all';
+  let filterQuery = '';
+  let sortBy: SortOption = 'date-desc';
 
   // --- DOM ---
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -83,6 +89,10 @@
   const searchIcon = $('searchIcon');
   const searchResultsDiv = $('searchResults');
   const searchErrorDiv = $('searchError');
+  const collectionControls = $('collectionControls');
+  const collectionFilterInput = $<HTMLInputElement>('collectionFilterInput');
+  const collectionSortSelect = $<HTMLSelectElement>('collectionSortSelect');
+  const statusFilterBar = $('statusFilterBar');
   const movieListLoadingDiv = $('movieListLoading');
   const movieListErrorDiv = $('movieListError');
   const movieGrid = $('movieGrid');
@@ -113,12 +123,36 @@
   });
 
   movieGrid.addEventListener('click', (e: MouseEvent) => {
+    const resetBtn = (e.target as HTMLElement).closest('.btn-reset-filters') as HTMLButtonElement | null;
+    if (resetBtn) {
+      resetCollectionFilters();
+      return;
+    }
+
     const btn = (e.target as HTMLElement).closest('.btn-mark-seen') as HTMLButtonElement | null;
     if (!btn?.dataset.movieIndex) return;
     const idx = parseInt(btn.dataset.movieIndex, 10);
     const movie = loadedMovies[idx];
     if (!movie) return;
     openMarkAsSeenModal(movie);
+  });
+
+  collectionFilterInput.addEventListener('input', () => {
+    filterQuery = collectionFilterInput.value;
+    renderFilteredMovies();
+  });
+
+  collectionSortSelect.addEventListener('change', () => {
+    sortBy = collectionSortSelect.value as SortOption;
+    renderFilteredMovies();
+  });
+
+  statusFilterBar.addEventListener('click', (e: MouseEvent) => {
+    const pill = (e.target as HTMLElement).closest('.filter-pill') as HTMLButtonElement | null;
+    if (!pill?.dataset.statusFilter) return;
+    activeStatusFilter = pill.dataset.statusFilter as StatusFilter;
+    updateStatusPillActiveState();
+    renderFilteredMovies();
   });
 
   // --- Helpers ---
@@ -234,9 +268,71 @@
 
   // --- Core Functions ---
 
+  function normalizeText(value: unknown): string {
+    return String(value === null || value === undefined ? '' : value)
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/\p{Diacritic}/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function canonicalStatusKey(movie: Movie): 'vu' | 'a-voir' | 'abandonne' | 'other' {
+    if (isWatchlistMovie(movie)) return 'a-voir';
+    const s = normalizeText(movie.STATUS);
+    if (s === 'vu' || s === 'watched' || s === 'seen') return 'vu';
+    if (s === 'abandonne') return 'abandonne';
+    return 'other';
+  }
+
+  function parseNumeric(value: unknown): number {
+    if (value === null || value === undefined || value === '') return -Infinity;
+    const n = parseFloat(String(value).replace(',', '.'));
+    return isNaN(n) ? -Infinity : n;
+  }
+
+  function updateStatusPillActiveState() {
+    statusFilterBar.querySelectorAll<HTMLButtonElement>('.filter-pill').forEach(pill => {
+      pill.classList.toggle('active', pill.dataset.statusFilter === activeStatusFilter);
+    });
+  }
+
+  function updateStatusPillCounts() {
+    const counts = { all: loadedMovies.length, vu: 0, 'a-voir': 0, abandonne: 0 };
+    loadedMovies.forEach(movie => {
+      const key = canonicalStatusKey(movie);
+      if (key === 'vu' || key === 'a-voir' || key === 'abandonne') {
+        counts[key]++;
+      }
+    });
+
+    const labels: Record<StatusFilter, string> = {
+      all: 'Tous',
+      vu: 'Vu',
+      'a-voir': 'À voir',
+      abandonne: 'Abandonné',
+    };
+
+    statusFilterBar.querySelectorAll<HTMLButtonElement>('.filter-pill').forEach(pill => {
+      const key = pill.dataset.statusFilter as StatusFilter;
+      if (key && key in labels) {
+        pill.textContent = `${labels[key]} (${counts[key]})`;
+      }
+    });
+  }
+
+  function resetCollectionFilters() {
+    filterQuery = '';
+    activeStatusFilter = 'all';
+    collectionFilterInput.value = '';
+    updateStatusPillActiveState();
+    renderFilteredMovies();
+  }
+
   function loadMovies(preserveFeedback: boolean = false) {
     movieListLoadingDiv.classList.remove('d-none');
     movieListErrorDiv.classList.add('d-none');
+    collectionControls.classList.add('d-none');
     movieGrid.innerHTML = '';
     movieCountEl.textContent = '';
     if (!preserveFeedback) clearFeedback();
@@ -286,14 +382,82 @@
     loadedMovies = movies || [];
 
     if (loadedMovies.length === 0) {
+      collectionControls.classList.add('d-none');
       movieGrid.innerHTML = '<div class="empty-state"><p>Aucun film dans la liste.<br>Recherchez un film ci-dessus pour commencer !</p></div>';
       movieCountEl.textContent = '0 films';
       return;
     }
 
-    movieCountEl.textContent = `${loadedMovies.length} film${loadedMovies.length > 1 ? 's' : ''}`;
+    collectionControls.classList.remove('d-none');
+    updateStatusPillCounts();
+    updateStatusPillActiveState();
+    renderFilteredMovies();
+  }
 
-    movieGrid.innerHTML = loadedMovies.map((movie, idx) => {
+  function renderFilteredMovies() {
+    const queryNorm = normalizeText(filterQuery);
+    const total = loadedMovies.length;
+
+    const entries = loadedMovies
+      .map((movie, index) => ({ movie, index }))
+      .filter(({ movie }) => {
+        if (activeStatusFilter !== 'all' && canonicalStatusKey(movie) !== activeStatusFilter) {
+          return false;
+        }
+        if (!queryNorm) return true;
+        const haystack = normalizeText([
+          movie['TITRE FILM'],
+          movie.REALISATEUR,
+          movie.ACTEURS,
+          movie.GENRES,
+          movie.YEAR,
+          movie.REMARQUES,
+          movie.PLOT,
+        ].join(' '));
+        return haystack.includes(queryNorm);
+      });
+
+    entries.sort((a, b) => {
+      switch (sortBy) {
+        case 'note-desc':
+          return parseNumeric(b.movie.NOTE) - parseNumeric(a.movie.NOTE)
+            || (b.movie._sortTs || 0) - (a.movie._sortTs || 0);
+        case 'imdb-desc':
+          return parseNumeric(b.movie.IMDB) - parseNumeric(a.movie.IMDB)
+            || (b.movie._sortTs || 0) - (a.movie._sortTs || 0);
+        case 'year-desc':
+          return parseNumeric(b.movie.YEAR) - parseNumeric(a.movie.YEAR)
+            || (b.movie._sortTs || 0) - (a.movie._sortTs || 0);
+        case 'title-asc':
+          return String(a.movie['TITRE FILM'] || '').localeCompare(
+            String(b.movie['TITRE FILM'] || ''),
+            'fr',
+            { sensitivity: 'base' }
+          );
+        case 'date-desc':
+        default:
+          return (b.movie._sortTs || 0) - (a.movie._sortTs || 0);
+      }
+    });
+
+    const isFiltered = activeStatusFilter !== 'all' || queryNorm.length > 0;
+    movieCountEl.textContent = isFiltered
+      ? `${entries.length} / ${total} film${total > 1 ? 's' : ''}`
+      : `${total} film${total > 1 ? 's' : ''}`;
+
+    if (entries.length === 0) {
+      movieGrid.innerHTML = `
+        <div class="empty-state">
+          <p>Aucun film ne correspond à votre filtre.</p>
+          <button type="button" class="btn btn-secondary btn-sm btn-reset-filters" style="margin-top:0.75rem">
+            Réinitialiser les filtres
+          </button>
+        </div>
+      `;
+      return;
+    }
+
+    movieGrid.innerHTML = entries.map(({ movie, index }) => {
       const fromWatchlist = isWatchlistMovie(movie);
       const posterUrl = safeUrl(movie.I_Url);
       const trailerUrl = safeUrl(movie.T_Url);
@@ -309,7 +473,7 @@
       const actions: string[] = [];
       if (fromWatchlist) {
         actions.push(
-          `<button type="button" class="btn-mark-seen" data-movie-index="${idx}" title="Marquer comme vu"><i class="fa-solid fa-check"></i></button>`
+          `<button type="button" class="btn-mark-seen" data-movie-index="${index}" title="Marquer comme vu"><i class="fa-solid fa-check"></i></button>`
         );
       }
       if (trailerUrl) actions.push(`<a href="${trailerUrl}" target="_blank" rel="noopener noreferrer" title="Trailer / IMDb"><i class="fa-solid fa-clapperboard"></i></a>`);
