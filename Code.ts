@@ -303,6 +303,7 @@ function onOpen(): void {
     .addItem("Ouvrir l'application", 'showApp')
     .addSeparator()
     .addItem('Configurer les clés API', 'setupApiKeys')
+    .addItem('Migrer la feuille en français', 'migrateSheetToFrench')
     .addToUi();
 }
 
@@ -823,4 +824,346 @@ function addMovie(movieData: MovieDetails): string {
   } catch (error: any) {
      throw new Error("Impossible d'ajouter le film à la feuille: " + error.message);
   }
+}
+
+// --- One-time French migration ----------------------------------------------
+
+interface TmdbSearchCandidate {
+  id: number;
+  title?: string;
+  original_title?: string;
+  release_date?: string;
+}
+
+interface FrenchMigrationState {
+  sheetIndex: number;
+  nextRow: number; // 1-based row number in sheet (>= 2)
+  updated: number;
+  skipped: number;
+}
+
+const FR_MIGRATION_STATE_KEY = 'FR_MIGRATION_STATE';
+const FR_MIGRATION_REPORT_SHEET = 'Rapport Migration FR';
+const FR_MIGRATION_MAX_MS = 260000; // 4m20s safety margin under Apps Script's 6m limit
+
+function fetchTmdbJsonWithRetry(url: string): any | null {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    const code = response.getResponseCode();
+    if (code === 200) {
+      return JSON.parse(response.getContentText());
+    }
+    if (code === 429 && attempt === 0) {
+      Utilities.sleep(1500);
+      continue;
+    }
+    Logger.log(`TMDB migration HTTP ${code}: ${response.getContentText()}`);
+    return null;
+  }
+  return null;
+}
+
+function pickBestTmdbMatch(
+  results: TmdbSearchCandidate[],
+  rawTitle: string,
+  rawYear: string
+): TmdbSearchCandidate | null {
+  if (!results || results.length === 0) return null;
+
+  const targetTitle = normalizeName(rawTitle);
+  const yearMatch = String(rawYear || '').match(/(\d{4})/);
+  const targetYear = yearMatch ? Number(yearMatch[1]) : null;
+
+  const candidateYear = (r: TmdbSearchCandidate): number | null => {
+    const m = String(r.release_date || '').match(/^(\d{4})/);
+    return m ? Number(m[1]) : null;
+  };
+
+  const titleMatches = (r: TmdbSearchCandidate): boolean =>
+    normalizeName(r.title || '') === targetTitle ||
+    normalizeName(r.original_title || '') === targetTitle;
+
+  if (targetYear !== null) {
+    const exactTitleAndYear = results.find(r => titleMatches(r) && candidateYear(r) === targetYear);
+    if (exactTitleAndYear) return exactTitleAndYear;
+
+    const exactTitleNearYear = results.find(r => {
+      const y = candidateYear(r);
+      return titleMatches(r) && y !== null && Math.abs(y - targetYear) <= 1;
+    });
+    if (exactTitleNearYear) return exactTitleNearYear;
+
+    const exactYear = results.find(r => candidateYear(r) === targetYear);
+    if (exactYear) return exactYear;
+
+    const nearYear = results.find(r => {
+      const y = candidateYear(r);
+      return y !== null && Math.abs(y - targetYear) <= 1;
+    });
+    if (nearYear) return nearYear;
+
+    return null;
+  }
+
+  const exactTitle = results.find(r => titleMatches(r));
+  if (exactTitle) return exactTitle;
+
+  return results.length === 1 ? results[0] : null;
+}
+
+function findTmdbIdForRow(
+  apiKey: string,
+  title: string,
+  year: string,
+  trailerOrImdbLink: string | null
+): number | null {
+  if (trailerOrImdbLink) {
+    const imdbMatch = trailerOrImdbLink.match(/imdb\.com\/title\/(tt\d+)/i);
+    if (imdbMatch) {
+      const findUrl =
+        `https://api.themoviedb.org/3/find/${encodeURIComponent(imdbMatch[1])}` +
+        `?api_key=${encodeURIComponent(apiKey)}&external_source=imdb_id&language=fr-FR`;
+      const found = fetchTmdbJsonWithRetry(findUrl);
+      if (found && Array.isArray(found.movie_results) && found.movie_results.length > 0) {
+        return found.movie_results[0].id;
+      }
+    }
+  }
+
+  const yearMatch = String(year || '').match(/(\d{4})/);
+  const yearParam = yearMatch ? `&year=${yearMatch[1]}` : '';
+  const baseSearchUrl =
+    `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(apiKey)}` +
+    `&query=${encodeURIComponent(title)}&language=fr-FR&include_adult=false`;
+
+  const primary = fetchTmdbJsonWithRetry(baseSearchUrl + yearParam);
+  const primaryPick = primary && Array.isArray(primary.results)
+    ? pickBestTmdbMatch(primary.results, title, year)
+    : null;
+  if (primaryPick) return primaryPick.id;
+
+  // Release years occasionally differ by ±1 between US and FR theatrical dates.
+  if (yearParam) {
+    const fallback = fetchTmdbJsonWithRetry(baseSearchUrl);
+    const fallbackPick = fallback && Array.isArray(fallback.results)
+      ? pickBestTmdbMatch(fallback.results, title, year)
+      : null;
+    if (fallbackPick) return fallbackPick.id;
+  }
+
+  return null;
+}
+
+function appendMigrationSkippedRows(
+  ss: GoogleAppsScript.Spreadsheet.Spreadsheet,
+  rows: (string | number)[][]
+): void {
+  if (rows.length === 0) return;
+  let reportSheet = ss.getSheetByName(FR_MIGRATION_REPORT_SHEET);
+  if (!reportSheet) {
+    reportSheet = ss.insertSheet(FR_MIGRATION_REPORT_SHEET);
+    reportSheet.getRange(1, 1, 1, 5).setValues([['Onglet', 'Ligne', 'Titre original', 'Année', 'Raison']]);
+  }
+  const startRow = reportSheet.getLastRow() + 1;
+  reportSheet.getRange(startRow, 1, rows.length, 5).setValues(rows);
+}
+
+/**
+ * Translates existing movie rows (TITRE FILM, PLOT, GENRES) in both the watched
+ * sheet and the optional A VOIR sheet to French via TMDB, creating EN backups
+ * first and supporting automatic pause/resume within Apps Script's 6-minute cap.
+ */
+function migrateSheetToFrench(): void {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getScriptProperties();
+
+  const savedRaw = props.getProperty(FR_MIGRATION_STATE_KEY);
+  const resuming = !!savedRaw;
+
+  const confirm = ui.alert(
+    resuming ? 'Reprendre la migration en français' : 'Migrer la feuille en français',
+    resuming
+      ? 'Une migration précédente a été mise en pause avant la limite de temps Google.\n\n' +
+        'Voulez-vous reprendre exactement là où elle s\'est arrêtée ?'
+      : 'Cette action va :\n' +
+        '1. Créer des onglets de sauvegarde "(Backup EN)" avant toute modification.\n' +
+        '2. Traduire TITRE FILM, PLOT et GENRES en français via TMDB (pour Reading Log et A VOIR).\n' +
+        '3. Convertir les anciennes dates texte en vraies dates Google Sheets.\n' +
+        '4. Conserver intactes vos notes, remarques, statuts, affiches et bandes-annonces.\n\n' +
+        'Continuer ?',
+    ui.ButtonSet.YES_NO
+  );
+  if (confirm !== ui.Button.YES) return;
+
+  let apiKey: string;
+  try {
+    apiKey = getTmdbApiKey();
+  } catch (err: any) {
+    ui.alert('Clé API manquante', err.message, ui.ButtonSet.OK);
+    return;
+  }
+
+  const watchedSheet = resolveWatchedSheet(ss);
+  const targetSheets: GoogleAppsScript.Spreadsheet.Sheet[] = [watchedSheet];
+  const watchlistSheet = findSheetByAliases(ss, WATCHLIST_SHEET_ALIASES);
+  if (watchlistSheet && watchlistSheet.getSheetId() !== watchedSheet.getSheetId()) {
+    targetSheets.push(watchlistSheet);
+  }
+
+  // Clear any previous report tab when starting a fresh migration.
+  if (!resuming) {
+    const oldReport = ss.getSheetByName(FR_MIGRATION_REPORT_SHEET);
+    if (oldReport) ss.deleteSheet(oldReport);
+  }
+
+  // Create backups once (never overwrite an existing backup when resuming).
+  const backupNames: string[] = [];
+  targetSheets.forEach(sheet => {
+    const backupName = `${sheet.getName()} (Backup EN)`;
+    backupNames.push(backupName);
+    if (!ss.getSheetByName(backupName)) {
+      const backup = sheet.copyTo(ss);
+      backup.setName(backupName);
+    }
+  });
+
+  const state: FrenchMigrationState = savedRaw
+    ? JSON.parse(savedRaw)
+    : { sheetIndex: 0, nextRow: 2, updated: 0, skipped: 0 };
+
+  const headerLookup = buildHeaderLookup();
+  const startTime = Date.now();
+  const skippedBatch: (string | number)[][] = [];
+
+  for (let sIdx = state.sheetIndex; sIdx < targetSheets.length; sIdx++) {
+    const sheet = targetSheets[sIdx];
+    const dataRange = sheet.getDataRange();
+    const values = dataRange.getValues();
+    if (values.length < 2) {
+      state.nextRow = 2;
+      continue;
+    }
+
+    const formulas = dataRange.getFormulas();
+    const richText = dataRange.getRichTextValues();
+    const headers = values[0].map((h: any) => String(h).trim());
+
+    const findCol = (canonical: string): number =>
+      headers.findIndex(h => headerLookup[normalizeName(h)] === canonical);
+
+    const titleIdx = findCol('TITRE FILM');
+    if (titleIdx === -1) {
+      state.nextRow = 2;
+      continue;
+    }
+
+    const plotIdx = findCol('PLOT');
+    const genresIdx = findCol('GENRES');
+    const yearIdx = findCol('YEAR');
+    const trailerIdx = findCol('T');
+    const dateIdx = findCol('DATE');
+
+    const startRowIdx = sIdx === state.sheetIndex ? Math.max(1, state.nextRow - 1) : 1;
+
+    for (let r = startRowIdx; r < values.length; r++) {
+      if (Date.now() - startTime > FR_MIGRATION_MAX_MS) {
+        appendMigrationSkippedRows(ss, skippedBatch);
+        props.setProperty(
+          FR_MIGRATION_STATE_KEY,
+          JSON.stringify({
+            sheetIndex: sIdx,
+            nextRow: r + 1,
+            updated: state.updated,
+            skipped: state.skipped,
+          })
+        );
+        SpreadsheetApp.flush();
+        ui.alert(
+          'Migration en pause (limite de temps)',
+          `${state.updated} film(s) déjà traduits, ${state.skipped} ignoré(s).\n\n` +
+          `Relancez simplement "🎬 Movie Tracker > Migrer la feuille en français" pour continuer à partir de la ligne ${r + 1} de "${sheet.getName()}".`,
+          ui.ButtonSet.OK
+        );
+        return;
+      }
+
+      const row = values[r];
+      const rowNum = r + 1;
+      const rawTitle = String(row[titleIdx] === null || row[titleIdx] === undefined ? '' : row[titleIdx]).trim();
+      if (!rawTitle) continue;
+
+      // Convert legacy text date strings into true Date cells.
+      if (dateIdx !== -1 && typeof row[dateIdx] === 'string' && row[dateIdx].trim()) {
+        const parsedDate = parseSheetDate(row[dateIdx]);
+        if (parsedDate) {
+          sheet
+            .getRange(rowNum, dateIdx + 1)
+            .setValue(new Date(parsedDate.getFullYear(), parsedDate.getMonth(), parsedDate.getDate()));
+        }
+      }
+
+      const rawYear = yearIdx !== -1 && row[yearIdx] !== null && row[yearIdx] !== undefined
+        ? String(row[yearIdx]).trim()
+        : '';
+
+      const trailerLink = trailerIdx !== -1
+        ? extractCellLink(
+            formulas[r] ? formulas[r][trailerIdx] : '',
+            richText[r] ? richText[r][trailerIdx] : null,
+            row[trailerIdx]
+          )
+        : null;
+
+      const tmdbId = findTmdbIdForRow(apiKey, rawTitle, rawYear, trailerLink);
+      if (!tmdbId) {
+        state.skipped++;
+        skippedBatch.push([sheet.getName(), rowNum, rawTitle, rawYear, 'Aucun film TMDB correspondant trouvé']);
+        continue;
+      }
+
+      const detailsUrl = `https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${encodeURIComponent(apiKey)}&language=fr-FR`;
+      const details: TmdbDetailResponse | null = fetchTmdbJsonWithRetry(detailsUrl);
+      if (!details) {
+        state.skipped++;
+        skippedBatch.push([sheet.getName(), rowNum, rawTitle, rawYear, `Erreur API TMDB (id=${tmdbId})`]);
+        continue;
+      }
+
+      if (details.title && details.title.trim()) {
+        sheet.getRange(rowNum, titleIdx + 1).setValue(sanitizeSheetText(details.title.trim()));
+      }
+      if (plotIdx !== -1 && details.overview && details.overview.trim()) {
+        sheet.getRange(rowNum, plotIdx + 1).setValue(sanitizeSheetText(details.overview.trim()));
+      }
+      if (genresIdx !== -1 && Array.isArray(details.genres) && details.genres.length > 0) {
+        const frGenres = details.genres.map(g => g.name).filter(Boolean).join(', ');
+        if (frGenres) {
+          sheet.getRange(rowNum, genresIdx + 1).setValue(sanitizeSheetText(frGenres));
+        }
+      }
+
+      state.updated++;
+      Utilities.sleep(60);
+    }
+
+    state.nextRow = 2;
+  }
+
+  props.deleteProperty(FR_MIGRATION_STATE_KEY);
+  appendMigrationSkippedRows(ss, skippedBatch);
+  SpreadsheetApp.flush();
+
+  const skippedNote = state.skipped > 0
+    ? `\n• ${state.skipped} ligne(s) ignorée(s) — voir l'onglet "${FR_MIGRATION_REPORT_SHEET}".`
+    : '\n• Aucune ligne ignorée.';
+
+  ui.alert(
+    'Migration en français terminée !',
+    `• ${state.updated} film(s) traduits en français.` +
+    skippedNote +
+    `\n• Sauvegardes conservées : ${backupNames.join(', ')}.\n\n` +
+    `Astuce : vous pouvez aussi passer Google Sheets en français via Fichier > Paramètres > Paramètres régionaux > France pour afficher les dates en JJ/MM/AAAA.`,
+    ui.ButtonSet.OK
+  );
 }
