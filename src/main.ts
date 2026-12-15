@@ -64,6 +64,11 @@
       rtScore?: string;
   }
 
+  const POSTER_FALLBACK_SVG =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'%3E%3Crect width='200' height='300' fill='%23f1f5f9'/%3E%3Ctext x='100' y='158' text-anchor='middle' font-size='48'%3E%F0%9F%8E%AC%3C/text%3E%3C/svg%3E";
+
+  let feedbackTimer: number | null = null;
+
   // --- DOM ---
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -78,16 +83,17 @@
   const movieGrid = $('movieGrid');
   const movieCountEl = $('movieCount');
   const addFeedbackDiv = $('addFeedback');
+  const modalErrorDiv = $('modalError');
   const saveMovieButton = $<HTMLButtonElement>('saveMovieButton');
   const saveSpinner = $('saveSpinner');
   const addMovieModal = new bootstrap.Modal(document.getElementById('addMovieModal'));
 
   // --- Events ---
-  document.addEventListener('DOMContentLoaded', loadMovies);
+  document.addEventListener('DOMContentLoaded', () => loadMovies());
   saveMovieButton.addEventListener('click', handleSaveMovie);
   searchButton.addEventListener('click', handleSearch);
 
-  searchInput.addEventListener('keypress', (e: KeyboardEvent) => {
+  searchInput.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.key === 'Enter') { e.preventDefault(); handleSearch(); }
   });
 
@@ -122,20 +128,70 @@
   }
 
   function showFeedback(msg: string, ok: boolean = true) {
+    if (feedbackTimer !== null) {
+      window.clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
     addFeedbackDiv.textContent = msg;
     addFeedbackDiv.className = `alert ${ok ? 'alert-success' : 'alert-danger'}`;
     addFeedbackDiv.classList.remove('d-none');
-    if (ok) setTimeout(() => clearFeedback(), 4000);
+    if (ok) {
+      const durationMs = msg.includes('(') ? 7000 : 4500;
+      feedbackTimer = window.setTimeout(() => clearFeedback(), durationMs);
+    }
   }
 
   function clearFeedback() {
+    if (feedbackTimer !== null) {
+      window.clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
     addFeedbackDiv.classList.add('d-none');
     addFeedbackDiv.textContent = '';
     addFeedbackDiv.className = 'alert d-none';
   }
 
+  function clearModalError() {
+    modalErrorDiv.classList.add('d-none');
+    modalErrorDiv.textContent = '';
+  }
+
   function escHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeUrl(url?: string): string {
+    if (!url) return '';
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return '';
+    return escHtml(trimmed);
+  }
+
+  function todayIsoDate(): string {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  function toIsoDateInputValue(value?: string): string {
+    if (!value) return todayIsoDate();
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) {
+      const y = parsed.getFullYear();
+      const m = String(parsed.getMonth() + 1).padStart(2, '0');
+      const d = String(parsed.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    return todayIsoDate();
   }
 
   // --- Status badge helper ---
@@ -143,7 +199,9 @@
     if (!status) return '';
     const s = status.trim().toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
     if (s === 'vu') return '<span class="badge badge-status badge-vu">Vu</span>';
-    if (['a voir', 'à voir'].includes(status.trim())) return '<span class="badge badge-status badge-a-voir">À voir</span>';
+    if (s === 'a voir' || s === 'a-voir' || s === 'avoir' || s === 'to watch') {
+      return '<span class="badge badge-status badge-a-voir">À voir</span>';
+    }
     if (s === 'abandonne') return '<span class="badge badge-status badge-abandonne">Abandonné</span>';
     return `<span class="badge badge-status badge-abandonne">${escHtml(status)}</span>`;
   }
@@ -162,12 +220,12 @@
 
   // --- Core Functions ---
 
-  function loadMovies() {
+  function loadMovies(preserveFeedback: boolean = false) {
     movieListLoadingDiv.classList.remove('d-none');
     movieListErrorDiv.classList.add('d-none');
     movieGrid.innerHTML = '';
     movieCountEl.textContent = '';
-    clearFeedback();
+    if (!preserveFeedback) clearFeedback();
 
     google.script.run
       .withSuccessHandler(displayMovies)
@@ -190,7 +248,8 @@
     movieCountEl.textContent = `${movies.length} film${movies.length > 1 ? 's' : ''}`;
 
     movieGrid.innerHTML = movies.map(movie => {
-      const posterUrl = movie.I_Url || '';
+      const posterUrl = safeUrl(movie.I_Url);
+      const trailerUrl = safeUrl(movie.T_Url);
       const posterImg = posterUrl
         ? `<img src="${posterUrl}" alt="" class="movie-poster" loading="lazy">`
         : '<div class="movie-poster" style="display:flex;align-items:center;justify-content:center;font-size:1.5rem">🎬</div>';
@@ -200,8 +259,8 @@
       const director = movie.REALISATEUR ? escHtml(String(movie.REALISATEUR)) : '';
 
       const actions: string[] = [];
-      if (movie.T_Url) actions.push(`<a href="${movie.T_Url}" target="_blank" title="Trailer / IMDb"><i class="fa-solid fa-clapperboard"></i></a>`);
-      if (movie.I_Url) actions.push(`<a href="${movie.I_Url}" target="_blank" title="Affiche"><i class="fa-solid fa-image"></i></a>`);
+      if (trailerUrl) actions.push(`<a href="${trailerUrl}" target="_blank" rel="noopener noreferrer" title="Trailer / IMDb"><i class="fa-solid fa-clapperboard"></i></a>`);
+      if (posterUrl) actions.push(`<a href="${posterUrl}" target="_blank" rel="noopener noreferrer" title="Affiche"><i class="fa-solid fa-image"></i></a>`);
 
       return `
         <div class="movie-card">
@@ -225,7 +284,10 @@
 
   function handleSearch() {
     const query = searchInput.value.trim();
-    if (!query) { showError("Veuillez entrer un terme de recherche.", searchErrorDiv); return; }
+    if (query.length < 2) {
+      showError("Veuillez entrer au moins 2 caractères.", searchErrorDiv);
+      return;
+    }
 
     showLoading(searchSpinner, searchButton);
     searchResultsDiv.innerHTML = '';
@@ -250,16 +312,20 @@
 
     searchResultsDiv.innerHTML = results.map(movie => {
       const safeTitle = escHtml(movie.title);
+      const safeYear = escHtml(String(movie.year || 'N/A'));
       const safeOverview = movie.overview ? escHtml(movie.overview) : 'Pas de description.';
-      const poster = movie.poster_path || 'https://via.placeholder.com/200x300.png?text=No+Image';
+      const posterUrl = safeUrl(movie.poster_path);
+      const posterEl = posterUrl
+        ? `<img src="${posterUrl}" alt="${safeTitle}" loading="lazy">`
+        : '<div class="search-poster-fallback" aria-hidden="true">🎬</div>';
 
       return `
         <div class="search-card">
-          <img src="${poster}" alt="${safeTitle}" loading="lazy">
+          ${posterEl}
           <div class="search-card-body">
-            <h5>${safeTitle} (${movie.year})</h5>
+            <h5>${safeTitle} (${safeYear})</h5>
             <p>${safeOverview}</p>
-            <button class="btn btn-success btn-sm btn-add-movie" data-tmdb-id="${movie.id}">
+            <button class="btn btn-success btn-sm btn-add-movie" data-tmdb-id="${escHtml(String(movie.id))}">
               <i class="fas fa-plus"></i> Ajouter
             </button>
           </div>
@@ -270,12 +336,14 @@
 
   // --- Modal ---
   function populateAndShowModal(d: MovieDetails) {
+    clearModalError();
     const setVal = (id: string, val: string) => { const el = $<HTMLInputElement>(id); if (el) el.value = val || ''; };
     const setCheck = (id: string, v: boolean) => { const el = $<HTMLInputElement>(id); if (el) el.checked = v; };
     const setText = (id: string, t: string) => { const el = $(id); if (el) el.textContent = t; };
 
     const poster = $<HTMLImageElement>('modalPoster');
-    if (poster) poster.src = d.posterUrl || 'https://via.placeholder.com/200x300.png?text=Affiche';
+    const validPoster = d.posterUrl && /^https?:\/\//i.test(d.posterUrl.trim()) ? d.posterUrl.trim() : '';
+    if (poster) poster.src = validPoster || POSTER_FALLBACK_SVG;
 
     setText('modalTitleYear', `${d.title || 'Inconnu'} (${d.year || 'N/A'})`);
     setText('modalDirector', d.director || 'N/A');
@@ -283,9 +351,8 @@
     setText('modalGenres', d.genres || 'N/A');
     setText('modalDuration', d.duration || 'N/A');
     setText('modalPlotDisplay', d.plot || '');
-    setVal('modalPlot', d.plot || '');
 
-    setVal('modalDate', d.dateAdded || new Date().toLocaleDateString('en-US'));
+    setVal('modalDate', toIsoDateInputValue(d.dateAdded));
     setVal('modalStatus', d.status || 'Vu');
     setCheck('modalSuiteCheck', String(d.suite).toUpperCase() === 'TRUE');
     setVal('modalNote', d.note || '');
@@ -300,7 +367,7 @@
     setVal('modalPlotHidden', d.plot || '');
     setVal('modalImdbLink', d.imdbLink || '');
     setVal('modalTrailerLink', d.trailerLink || '');
-    setVal('modalPosterUrl', d.posterUrl || '');
+    setVal('modalPosterUrl', validPoster);
     setVal('modalImdbScore', d.imdbScore || '');
     setVal('modalRtScore', d.rtScore || '');
 
@@ -308,16 +375,26 @@
   }
 
   function handleSaveMovie() {
-    showLoading(saveSpinner, saveMovieButton);
-    clearFeedback();
-
+    clearModalError();
     const v = (id: string) => $<HTMLInputElement>(id).value;
     const c = (id: string) => $<HTMLInputElement>(id).checked;
+
+    const noteRaw = v('modalNote').trim().replace(',', '.');
+    if (noteRaw !== '') {
+      const n = parseFloat(noteRaw);
+      if (isNaN(n) || n < 0 || n > 20) {
+        showError('La note doit être comprise entre 0 et 20.', modalErrorDiv);
+        return;
+      }
+    }
+
+    showLoading(saveSpinner, saveMovieButton);
+    clearFeedback();
 
     const movieData: MovieDetails = {
       dateAdded: v('modalDate'), status: v('modalStatus'),
       suite: c('modalSuiteCheck') ? 'TRUE' : 'FALSE',
-      note: v('modalNote'), remarques: v('modalRemarques'),
+      note: noteRaw, remarques: v('modalRemarques'),
       title: v('modalTitle'), year: v('modalYear'),
       director: v('modalDirectorHidden'), actors: v('modalActorsHidden'),
       genres: v('modalGenresHidden'), duration: v('modalDurationHidden'),
@@ -332,11 +409,11 @@
         hideLoading(saveSpinner, saveMovieButton);
         addMovieModal.hide();
         showFeedback(resp, true);
-        loadMovies();
+        loadMovies(true);
       })
       .withFailureHandler((err: Error) => {
         hideLoading(saveSpinner, saveMovieButton);
-        showFeedback("Erreur: " + err.message, false);
+        showError("Erreur: " + err.message, modalErrorDiv);
       })
       .addMovie(movieData);
   }

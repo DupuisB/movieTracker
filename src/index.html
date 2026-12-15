@@ -60,10 +60,11 @@
               <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
+              <div id="modalError" class="alert alert-danger d-none" role="alert"></div>
               <form id="addMovieForm">
                 <!-- Movie info display (read-only) -->
                 <div class="modal-movie-info">
-                  <img id="modalPoster" src="https://via.placeholder.com/200x300.png?text=Affiche" alt="Affiche">
+                  <img id="modalPoster" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'%3E%3Crect width='200' height='300' fill='%23f1f5f9'/%3E%3Ctext x='100' y='158' text-anchor='middle' font-size='48'%3E%F0%9F%8E%AC%3C/text%3E%3C/svg%3E" alt="Affiche">
                   <div class="modal-movie-details">
                     <h4 id="modalTitleYear">Titre (Année)</h4>
                     <div class="detail-row"><i class="fas fa-user"></i> <span id="modalDirector">Réalisateur</span></div>
@@ -78,7 +79,7 @@
                 <div class="modal-form-section">
                   <div class="form-group">
                     <label for="modalDate"><i class="fas fa-calendar-day me-1"></i>Date d'ajout</label>
-                    <input type="text" id="modalDate" placeholder="mm/dd/yyyy">
+                    <input type="date" id="modalDate">
                   </div>
                   <div class="form-group">
                     <label for="modalStatus"><i class="fas fa-flag me-1"></i>Statut</label>
@@ -90,7 +91,7 @@
                   </div>
                   <div class="form-group">
                     <label for="modalNote"><i class="fas fa-star me-1"></i>Ma Note (/20)</label>
-                    <input type="number" step="0.5" id="modalNote" placeholder="Ex: 15.5">
+                    <input type="number" min="0" max="20" step="0.5" id="modalNote" placeholder="Ex: 15.5">
                   </div>
                   <div class="form-check-row">
                     <input type="checkbox" id="modalSuiteCheck">
@@ -103,7 +104,6 @@
                 </div>
 
                 <!-- Hidden fields -->
-                <input type="hidden" id="modalPlot">
                 <input type="hidden" id="modalImdbLink">
                 <input type="hidden" id="modalTrailerLink">
                 <input type="hidden" id="modalPosterUrl">
