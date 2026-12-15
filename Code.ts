@@ -569,7 +569,7 @@ function searchTmdb(query: string): any[] {
   }
   try {
     const apiKey = getTmdbApiKey();
-    const url = `https://api.themoviedb.org/3/search/movie?api_key=${apiKey}&query=${encodeURIComponent(query)}&language=en-US&include_adult=false`;
+    const url = `https://api.themoviedb.org/3/search/movie?api_key=${apiKey}&query=${encodeURIComponent(query)}&language=fr-FR&include_adult=false`;
     const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
     const json = JSON.parse(response.getContentText());
 
@@ -603,23 +603,23 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
   // --- Step 1: Fetch from TMDB ---
   try {
     const apiKey = getTmdbApiKey();
-    const url = `https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=credits,videos`;
+    const url = `https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${apiKey}&language=fr-FR&append_to_response=credits,videos&include_video_language=fr,en,null`;
     const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
     const json = JSON.parse(response.getContentText());
 
     if (response.getResponseCode() !== 200) {
       Logger.log("TMDB Details Error: " + response.getContentText());
-      throw new Error("TMDB API error fetching details.");
+      throw new Error("Erreur de l'API TMDB lors de la récupération des détails.");
     }
     tmdbData = json;
 
   } catch (error: any) {
     Logger.log("Error fetching TMDB details: " + error);
-    throw new Error("Error fetching TMDB details: " + error.message);
+    throw new Error("Erreur lors de la récupération des détails TMDB: " + error.message);
   }
 
   // --- Extract essential data from TMDB ---
-  const title = tmdbData.title || 'Unknown Title';
+  const title = tmdbData.title || 'Titre inconnu';
   const plot = tmdbData.overview || '';
   const durationMinutes = tmdbData.runtime || 0;
   const duration = durationMinutes > 0 ? `${Math.floor(durationMinutes / 60)}h ${durationMinutes % 60}min` : '';
@@ -639,11 +639,11 @@ function getTmdbDetails(tmdbId: number): MovieDetails {
     actors = tmdbData.credits.cast.slice(0, 3).map((actor) => actor.name).join(', ');
   }
 
-  // Find YouTube Trailer Link from TMDB videos
+  // Find YouTube Trailer Link from TMDB videos (prefer French, fallback to English, then any)
   let trailerLink = null;
   if (tmdbData.videos && tmdbData.videos.results && tmdbData.videos.results.length > 0) {
-    // Prefer English trailer
-    const youtubeTrailer = tmdbData.videos.results.find((v) => v.site === 'YouTube' && v.type === 'Trailer' && v.iso_639_1 === 'en')
+    const youtubeTrailer = tmdbData.videos.results.find((v) => v.site === 'YouTube' && v.type === 'Trailer' && v.iso_639_1 === 'fr')
+                        || tmdbData.videos.results.find((v) => v.site === 'YouTube' && v.type === 'Trailer' && v.iso_639_1 === 'en')
                         || tmdbData.videos.results.find((v) => v.site === 'YouTube' && v.type === 'Trailer');
 
     if (youtubeTrailer) {
