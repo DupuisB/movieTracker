@@ -104,7 +104,21 @@
   const addMovieModal = new bootstrap.Modal(document.getElementById('addMovieModal'));
 
   // --- Events ---
-  document.addEventListener('DOMContentLoaded', () => loadMovies());
+  document.addEventListener('DOMContentLoaded', async () => {
+    if (import.meta.env.DEV) {
+      const { installMockGasIfNeeded } = await import('./mockGas');
+      if (installMockGasIfNeeded()) {
+        const header = document.querySelector('.app-header');
+        if (header) {
+          const badge = document.createElement('div');
+          badge.className = 'dev-mock-banner';
+          badge.textContent = 'Mode démo local — données simulées en mémoire';
+          header.appendChild(badge);
+        }
+      }
+    }
+    loadMovies();
+  });
   saveMovieButton.addEventListener('click', handleSaveMovie);
   searchButton.addEventListener('click', handleSearch);
 

@@ -72,6 +72,18 @@ body {
   background-clip: text;
 }
 
+.dev-mock-banner {
+  display: inline-block;
+  margin-top: 0.45rem;
+  padding: 0.2rem 0.65rem;
+  border-radius: 999px;
+  background: var(--warning-light);
+  color: var(--warning);
+  border: 1px solid #fde68a;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
 /* === Search Section === */
 .search-section {
   background: var(--bg-card);
