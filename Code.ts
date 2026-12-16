@@ -303,6 +303,7 @@ function onOpen(): void {
     .addItem("Ouvrir l'application", 'showApp')
     .addSeparator()
     .addItem('Configurer les clés API', 'setupApiKeys')
+    .addItem("Configurer l'accès IA (MCP)", 'setupAiAccess')
     .addItem('Migrer la feuille en français', 'migrateSheetToFrench')
     .addToUi();
 }
@@ -358,11 +359,20 @@ function setupApiKeys(): void {
 
 /**
  * @OnlyCurrentDoc
- * Serve the HTML interface for the Movie Tracker web app. Kept so existing
- * web-app deployments keep working; new copies should use the menu instead.
+ * Serve the HTML interface for the Movie Tracker web app.
+ * Because the Web App deployment accepts anonymous HTTP requests for the MCP
+ * endpoint (doPost), doGet requires the same secret ?key=... token so the
+ * standalone UI stays private to the owner. Opening via the Sheets menu
+ * (showApp) does not go through doGet and needs no key.
  */
-function doGet(e: GoogleAppsScript.Events.DoGet): GoogleAppsScript.HTML.HtmlOutput {
-  Logger.log("doGet function completed successfully. Preparing to return HTML.");
+function doGet(e: GoogleAppsScript.Events.DoGet): GoogleAppsScript.HTML.HtmlOutput | GoogleAppsScript.Content.TextOutput {
+  const providedKey = e && e.parameter && e.parameter.key ? String(e.parameter.key) : '';
+  if (!isValidAiApiKey(providedKey)) {
+    return ContentService
+      .createTextOutput("Accès refusé. Ajoutez ?key=... (Menu Google Sheets : 🎬 Movie Tracker > Configurer l'accès IA).")
+      .setMimeType(ContentService.MimeType.TEXT);
+  }
+  Logger.log("doGet authorized. Preparing to return HTML.");
   return HtmlService.createHtmlOutputFromFile('index')
       .setTitle('Movie Tracker Deluxe')
       .addMetaTag('viewport', 'width=device-width, initial-scale=1')
@@ -1166,4 +1176,462 @@ function migrateSheetToFrench(): void {
     `Astuce : vous pouvez aussi passer Google Sheets en français via Fichier > Paramètres > Paramètres régionaux > France pour afficher les dates en JJ/MM/AAAA.`,
     ui.ButtonSet.OK
   );
+}
+
+// --- AI / MCP Endpoint (Pure Apps Script) -----------------------------------
+
+const AI_API_KEY_PROP = 'AI_API_KEY';
+const MCP_SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+
+function isValidAiApiKey(provided: string): boolean {
+  const expected = PropertiesService.getScriptProperties().getProperty(AI_API_KEY_PROP);
+  if (!expected || !provided) return false;
+  const a = expected.trim();
+  const b = provided.trim();
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Menu helper: generates (or displays / rotates) the secret key used by
+ * Gemini / ChatGPT (MCP) and the standalone Web App URL.
+ */
+function setupAiAccess(): void {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  let key = props.getProperty(AI_API_KEY_PROP);
+
+  if (!key) {
+    key = Utilities.getUuid().replace(/-/g, '');
+    props.setProperty(AI_API_KEY_PROP, key);
+  } else {
+    const choice = ui.alert(
+      "Accès IA (MCP) déjà configuré",
+      "Une clé secrète existe déjà.\n\n" +
+      "Cliquez sur NON pour afficher la clé actuelle sans la changer, ou OUI pour en générer une nouvelle (l'ancienne cessera de fonctionner).",
+      ui.ButtonSet.YES_NO
+    );
+    if (choice === ui.Button.YES) {
+      key = Utilities.getUuid().replace(/-/g, '');
+      props.setProperty(AI_API_KEY_PROP, key);
+    }
+  }
+
+  let baseUrl = '';
+  try {
+    baseUrl = (ScriptApp.getService().getUrl() || '').replace(/\/dev$/, '/exec');
+  } catch (_err) {
+    baseUrl = '';
+  }
+
+  const fullUrl = baseUrl
+    ? `${baseUrl}?key=${key}`
+    : `https://script.google.com/macros/s/<VOTRE_DEPLOYMENT_ID>/exec?key=${key}`;
+
+  ui.alert(
+    "URL MCP & Web App privée",
+    "Utilisez cette URL dans Gemini (Connected Apps > MCP) ou ChatGPT (Custom MCP Server), ainsi que pour ouvrir l'app Web :\n\n" +
+    fullUrl +
+    "\n\nClé seule : " + key +
+    "\n\n⚠️ Gardez cette URL privée : elle permet de lire vos films et d'ajouter des films à 'A VOIR'.",
+    ui.ButtonSet.OK
+  );
+}
+
+function jsonTextOutput(payload: any): GoogleAppsScript.Content.TextOutput {
+  return ContentService
+    .createTextOutput(JSON.stringify(payload))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function mcpListMoviesTool(args: any): any {
+  const allMovies = getMovies();
+  const statusFilter = args && args.status ? String(args.status).trim().toLowerCase() : 'all';
+  const queryNorm = args && args.query ? normalizeName(args.query) : '';
+  const rawLimit = args && typeof args.limit === 'number' ? args.limit : 200;
+  const limit = Math.max(1, Math.min(500, Math.floor(rawLimit)));
+
+  const counts = { vu: 0, a_voir: 0, abandonne: 0 };
+  const classify = (m: Movie): 'vu' | 'a_voir' | 'abandonne' | 'other' => {
+    if (m._source === 'watchlist') return 'a_voir';
+    const s = normalizeName(m.STATUS || '');
+    if (s === 'VU' || s === 'WATCHED' || s === 'SEEN') return 'vu';
+    if (s === 'A VOIR' || s === 'A-VOIR' || s === 'AVOIR' || s === 'TO WATCH') return 'a_voir';
+    if (s === 'ABANDONNE') return 'abandonne';
+    return 'other';
+  };
+
+  allMovies.forEach(m => {
+    const k = classify(m);
+    if (k === 'vu' || k === 'a_voir' || k === 'abandonne') counts[k]++;
+  });
+
+  const filtered = allMovies.filter(m => {
+    if (statusFilter !== 'all' && classify(m) !== statusFilter) return false;
+    if (!queryNorm) return true;
+    const haystack = normalizeName([
+      m['TITRE FILM'],
+      m.REALISATEUR,
+      m.ACTEURS,
+      m.GENRES,
+      m.YEAR,
+      m.REMARQUES
+    ].join(' '));
+    return haystack.indexOf(queryNorm) !== -1;
+  });
+
+  const slice = filtered.slice(0, limit).map(m => {
+    const item: Record<string, any> = {
+      title: m['TITRE FILM'] || '',
+      year: m.YEAR ? String(m.YEAR) : '',
+      director: m.REALISATEUR ? String(m.REALISATEUR) : '',
+      genres: m.GENRES ? String(m.GENRES) : '',
+      status: m._source === 'watchlist' ? 'À voir' : String(m.STATUS || ''),
+      source: m._source || 'watched',
+    };
+    if (m.NOTE !== undefined && m.NOTE !== null && String(m.NOTE).trim() !== '') {
+      item.myNote = m.NOTE;
+    }
+    if (m.IMDB && String(m.IMDB).trim() && String(m.IMDB) !== 'N/A') {
+      item.imdb = String(m.IMDB);
+    }
+    if (m.RT && String(m.RT).trim() && String(m.RT) !== 'N/A') {
+      item.rt = String(m.RT);
+    }
+    if (m.REMARQUES && String(m.REMARQUES).trim()) {
+      item.remarques = String(m.REMARQUES).trim();
+    }
+    if (m.DATE) item.date = String(m.DATE);
+    return item;
+  });
+
+  return {
+    total: allMovies.length,
+    matched: filtered.length,
+    returned: slice.length,
+    counts,
+    movies: slice,
+  };
+}
+
+function mcpSearchTmdbTool(args: any): any {
+  const query = args && args.query ? String(args.query).trim() : '';
+  if (query.length < 2) {
+    throw new Error('Le paramètre "query" doit contenir au moins 2 caractères.');
+  }
+  const apiKey = getTmdbApiKey();
+  const yearMatch = args && args.year ? String(args.year).match(/(\d{4})/) : null;
+  const yearParam = yearMatch ? `&year=${yearMatch[1]}` : '';
+  const url =
+    `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(apiKey)}` +
+    `&query=${encodeURIComponent(query)}&language=fr-FR&include_adult=false${yearParam}`;
+  const json = fetchTmdbJsonWithRetry(url);
+  if (!json || !Array.isArray(json.results)) {
+    throw new Error("Erreur lors de la recherche TMDB.");
+  }
+
+  return {
+    results: json.results.slice(0, 5).map((r: any) => ({
+      tmdb_id: r.id,
+      title: r.title,
+      original_title: r.original_title,
+      year: r.release_date ? String(r.release_date).substring(0, 4) : '',
+      overview: r.overview || '',
+    })),
+  };
+}
+
+function mcpAddToWatchlistTool(args: any): any {
+  const rawTitle = args && args.title ? String(args.title).trim() : '';
+  const rawYear = args && args.year ? String(args.year).trim() : '';
+  const rawRemarques = args && args.remarques ? String(args.remarques).trim() : '';
+  const explicitId = args && args.tmdb_id !== undefined && args.tmdb_id !== null
+    ? Number(args.tmdb_id)
+    : NaN;
+
+  let tmdbId: number | null = !isNaN(explicitId) && explicitId > 0 ? explicitId : null;
+  if (!tmdbId) {
+    if (!rawTitle) {
+      throw new Error('Fournissez au moins "title" ou "tmdb_id".');
+    }
+    const apiKey = getTmdbApiKey();
+    tmdbId = findTmdbIdForRow(apiKey, rawTitle, rawYear, null);
+    if (!tmdbId) {
+      throw new Error(
+        `Aucun film TMDB trouvé pour "${rawTitle}"${rawYear ? ` (${rawYear})` : ''}. ` +
+        `Essayez d'abord l'outil search_tmdb pour obtenir le tmdb_id exact.`
+      );
+    }
+  }
+
+  const details = getTmdbDetails(tmdbId);
+  const resolvedTitle = details.title || rawTitle;
+  const resolvedYear = details.year || rawYear;
+
+  // Prevent duplicates across both watched movies and A VOIR.
+  const existing = getMovies();
+  const candidateTitles = [normalizeName(resolvedTitle)];
+  if (rawTitle && candidateTitles.indexOf(normalizeName(rawTitle)) === -1) {
+    candidateTitles.push(normalizeName(rawTitle));
+  }
+
+  const duplicate = existing.find(m => {
+    const mTitle = normalizeName(m['TITRE FILM'] || '');
+    if (candidateTitles.indexOf(mTitle) === -1) return false;
+    const mYear = m.YEAR ? String(m.YEAR).trim() : '';
+    if (resolvedYear && mYear && mYear !== resolvedYear) return false;
+    return true;
+  });
+
+  if (duplicate) {
+    const inWatchlist = duplicate._source === 'watchlist';
+    return {
+      status: inWatchlist ? 'already_in_watchlist' : 'already_watched',
+      message: inWatchlist
+        ? `"${duplicate['TITRE FILM']}" (${duplicate.YEAR || resolvedYear}) est déjà dans votre liste À voir.`
+        : `"${duplicate['TITRE FILM']}" (${duplicate.YEAR || resolvedYear}) est déjà dans votre liste de films vus (statut: ${duplicate.STATUS || 'Vu'}${duplicate.NOTE ? `, note: ${duplicate.NOTE}/20` : ''}).`,
+    };
+  }
+
+  const message = addMovie({
+    ...details,
+    dateAdded: formatIsoDate(new Date()),
+    status: 'À voir',
+    suite: 'FALSE',
+    note: '',
+    remarques: rawRemarques,
+  });
+
+  return {
+    status: 'added',
+    message,
+    movie: {
+      tmdb_id: tmdbId,
+      title: details.title,
+      year: details.year,
+      director: details.director,
+      genres: details.genres,
+      duration: details.duration,
+      imdbScore: details.imdbScore,
+      rtScore: details.rtScore,
+      remarques: rawRemarques,
+    },
+  };
+}
+
+const MCP_TOOLS_MANIFEST = [
+  {
+    name: 'get_my_movies',
+    description:
+      "Lit la collection complète de l'utilisateur depuis Google Sheets (films vus avec notes /20 et remarques, films abandonnés, et liste 'À voir'). Utile avant de recommander des films pour éviter les doublons et connaître ses goûts.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['all', 'vu', 'a_voir', 'abandonne'],
+          description: "Filtrer par statut (par défaut 'all' = films vus + À voir).",
+        },
+        query: {
+          type: 'string',
+          description: 'Filtre texte optionnel (titre, réalisateur, acteur, genre, année, remarques).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Nombre maximum de films à retourner (défaut 200, max 500).',
+        },
+      },
+    },
+  },
+  {
+    name: 'search_tmdb',
+    description:
+      "Recherche un film sur TMDB (métadonnées en français) afin d'obtenir son tmdb_id exact avant de l'ajouter à la liste À voir.",
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Titre du film (en français ou titre original).',
+        },
+        year: {
+          type: 'string',
+          description: 'Année de sortie optionnelle (ex: 2016).',
+        },
+      },
+    },
+  },
+  {
+    name: 'add_to_watchlist',
+    description:
+      "Ajoute un film à l'onglet 'A VOIR' (liste À voir uniquement) en remplissant automatiquement toutes les métadonnées françaises TMDB + notes IMDb/Rotten Tomatoes. Vérifie les doublons dans les films déjà vus et dans À voir.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Titre du film (français ou original).',
+        },
+        year: {
+          type: 'string',
+          description: 'Année de sortie optionnelle pour éviter les homonymes.',
+        },
+        tmdb_id: {
+          type: 'number',
+          description: 'ID TMDB exact si connu (prioritaire sur title/year).',
+        },
+        remarques: {
+          type: 'string',
+          description: 'Courte remarque optionnelle (ex: raison de la recommandation).',
+        },
+      },
+    },
+  },
+];
+
+function dispatchMcpTool(name: string, args: any): any {
+  switch (name) {
+    case 'get_my_movies':
+      return mcpListMoviesTool(args);
+    case 'search_tmdb':
+      return mcpSearchTmdbTool(args);
+    case 'add_to_watchlist':
+      return mcpAddToWatchlistTool(args);
+    default:
+      throw new Error(`Outil inconnu : ${name}`);
+  }
+}
+
+function handleMcpJsonRpc(req: any): any | null {
+  const id = req && req.id !== undefined ? req.id : null;
+  const method = req && typeof req.method === 'string' ? req.method : '';
+
+  // JSON-RPC notifications have no id and need no result body.
+  if (method.indexOf('notifications/') === 0) {
+    return null;
+  }
+
+  if (method === 'initialize') {
+    const requestedVersion = req.params && typeof req.params.protocolVersion === 'string'
+      ? req.params.protocolVersion
+      : MCP_SUPPORTED_PROTOCOL_VERSIONS[1];
+    const protocolVersion = MCP_SUPPORTED_PROTOCOL_VERSIONS.indexOf(requestedVersion) !== -1
+      ? requestedVersion
+      : MCP_SUPPORTED_PROTOCOL_VERSIONS[1];
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'movie-tracker', version: '1.0.0' },
+      },
+    };
+  }
+
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id, result: {} };
+  }
+
+  if (method === 'tools/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: { tools: MCP_TOOLS_MANIFEST },
+    };
+  }
+
+  if (method === 'tools/call') {
+    const toolName = req.params && typeof req.params.name === 'string' ? req.params.name : '';
+    const toolArgs = (req.params && req.params.arguments) || {};
+    try {
+      const output = dispatchMcpTool(toolName, toolArgs);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
+          isError: false,
+        },
+      };
+    } catch (err: any) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: `Erreur: ${err.message || String(err)}` }],
+          isError: true,
+        },
+      };
+    }
+  }
+
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  };
+}
+
+/**
+ * HTTP POST endpoint supporting both:
+ *   1. MCP Streamable HTTP (JSON-RPC 2.0: initialize, tools/list, tools/call)
+ *   2. Simple JSON actions ({ action: "get_my_movies" | "search_tmdb" | "add_to_watchlist", ... })
+ * Authenticated via ?key=<AI_API_KEY> (or body.key).
+ */
+function doPost(e: GoogleAppsScript.Events.DoPost): GoogleAppsScript.Content.TextOutput {
+  let body: any = {};
+  try {
+    const raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
+    body = JSON.parse(raw);
+  } catch (_err) {
+    return jsonTextOutput({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32700, message: 'Parse error: invalid JSON body.' },
+    });
+  }
+
+  const providedKey =
+    (e && e.parameter && e.parameter.key ? String(e.parameter.key) : '') ||
+    (body && !Array.isArray(body) && body.key ? String(body.key) : '');
+
+  if (!isValidAiApiKey(providedKey)) {
+    return jsonTextOutput({
+      jsonrpc: '2.0',
+      id: body && !Array.isArray(body) && body.id !== undefined ? body.id : null,
+      error: { code: -32001, message: 'Unauthorized: invalid or missing API key.' },
+    });
+  }
+
+  // Handle MCP JSON-RPC 2.0 (single or batch)
+  if (Array.isArray(body)) {
+    const responses = body.map(handleMcpJsonRpc).filter(r => r !== null);
+    return jsonTextOutput(responses);
+  }
+
+  if (body && (body.jsonrpc === '2.0' || typeof body.method === 'string')) {
+    const response = handleMcpJsonRpc(body);
+    return jsonTextOutput(response === null ? {} : response);
+  }
+
+  // Fallback: simple REST-style JSON ({ action, ... })
+  if (body && typeof body.action === 'string') {
+    try {
+      const result = dispatchMcpTool(body.action, body);
+      return jsonTextOutput({ ok: true, result });
+    } catch (err: any) {
+      return jsonTextOutput({ ok: false, error: err.message || String(err) });
+    }
+  }
+
+  return jsonTextOutput({
+    ok: false,
+    error: 'Requête non reconnue : envoyez une requête MCP JSON-RPC 2.0 ou { "action": "get_my_movies" | "add_to_watchlist" }.',
+  });
 }
